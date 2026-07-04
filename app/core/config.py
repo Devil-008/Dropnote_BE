@@ -1,22 +1,31 @@
 import os
 from dotenv import load_dotenv
+from urllib.parse import quote_plus  # স্পেশাল ক্যারেক্টার (@) এনকোড করার জন্য
 
 load_dotenv()
 
 class Config:
     SECRET_KEY = os.environ.get('SECRET_KEY', 'dev-key-12345')
     
-    # Database
+    # Database Configuration
     DB_USER = os.environ.get('DB_USER', 'tazaura_user')
     DB_PASSWORD = os.environ.get('DB_PASSWORD', 'Himanshu@100')
-    DB_HOST = os.environ.get('DB_HOST', 'localhost')
+    
+    # নোট: আপনার .env ফাইলে DB_HOST যদি ডকার কন্টেইনার হয় তবে 'db' দিন, আর ডকার ছাড়া একই VPS হলে '127.0.0.1' দিন।
+    DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
     DB_PORT = os.environ.get('DB_PORT', '3306')
     DB_NAME = os.environ.get('DB_NAME', 'dropnote')
-    SQLALCHEMY_DATABASE_URI = f"mysql+pymysql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+    
+    # পাসওয়ার্ডে থাকা '@' সাইনটি যেন ইউআরএল ব্রেক না করে, তাই এনকোড করা হলো
+    SAFE_PASSWORD = quote_plus(DB_PASSWORD)
+    
+    # কানেকশন স্ট্রিং-এ {DB_PASSWORD} এর জায়গায় {SAFE_PASSWORD} ব্যবহার করা হয়েছে
+    SQLALCHEMY_DATABASE_URI = f"mysql+pymysql://{DB_USER}:{SAFE_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
-    # Redis & Celery
-    REDIS_HOST = os.environ.get('REDIS_HOST', 'localhost')
+    # Redis & Celery Configuration
+    # নোট: আপনার .env ফাইলে ডকার কন্টেইনারের ক্ষেত্রে REDIS_HOST এর ভ্যালু 'redis' দিন, অন্যথায় '127.0.0.1' দিন।
+    REDIS_HOST = os.environ.get('REDIS_HOST', '127.0.0.1')
     REDIS_PORT = os.environ.get('REDIS_PORT', '6379')
     REDIS_URL = f"redis://{REDIS_HOST}:{REDIS_PORT}/0"
     
@@ -30,4 +39,4 @@ class Config:
     # Security
     RATE_LIMIT_REDIS_URL = REDIS_URL
     BCRYPT_LOG_ROUNDS = 12
-    FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5173')
+    FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://dropnote.tech')

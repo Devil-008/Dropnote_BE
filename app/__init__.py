@@ -1,3 +1,4 @@
+import os  # <--- Shurutei import kore nin
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from flask_socketio import SocketIO
@@ -6,7 +7,10 @@ from celery import Celery
 from .core.config import Config
 
 db = SQLAlchemy()
-socketio = SocketIO(cors_allowed_origins="*")
+
+# Strict origins update for extra safety (Apnar main and local dev environment)
+allowed_origins = ["http://localhost:3000", "https://dropnote.tech", "https://www.dropnote.tech"]
+socketio = SocketIO(cors_allowed_origins=allowed_origins)
 
 def make_celery(app_name):
     return Celery(
@@ -21,9 +25,15 @@ def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
     
-    CORS(app)
+    # CORS setup dynamic specific resources pattern mapping-e safe thake
+    CORS(app, resources={r"/api/*": {"origins": allowed_origins}}, supports_credentials=True)
+    
     db.init_app(app)
-    socketio.init_app(app, message_queue=Config.REDIS_URL)
+    socketio.init_app(app, message_queue=Config.REDIS_URL, cors_allowed_origins=allowed_origins)
+
+    # Ensure upload directory exists
+    if not os.path.exists(Config.UPLOAD_FOLDER):
+        os.makedirs(Config.UPLOAD_FOLDER)
 
     # Register Blueprints
     from .api.files import files_bp
@@ -34,13 +44,7 @@ def create_app():
     app.register_blueprint(notes_bp, url_prefix='/api/notes')
     app.register_blueprint(health_bp, url_prefix='/api/health')
 
-    # Ensure upload directory exists
-    if not os.path.exists(Config.UPLOAD_FOLDER):
-        os.makedirs(Config.UPLOAD_FOLDER)
-
     # Register WebSockets
     from .websockets import events
 
     return app
-
-import os
