@@ -2,6 +2,9 @@ import os
 from dotenv import load_dotenv
 from urllib.parse import quote_plus  # স্পেশাল ক্যারেক্টার (@) এনকোড করার জন্য
 
+basedir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+load_dotenv(os.path.join(basedir, '.env'))
+load_dotenv(os.path.join(basedir, '..', '.env'))
 load_dotenv()
 
 class Config:
@@ -12,7 +15,7 @@ class Config:
     DB_PASSWORD = os.environ.get('DB_PASSWORD', 'Himanshu@100')
     
     # নোট: আপনার .env ফাইলে DB_HOST যদি ডকার কন্টেইনার হয় তবে 'db' দিন, আর ডকার ছাড়া একই VPS হলে '127.0.0.1' দিন।
-    DB_HOST = os.environ.get('DB_HOST', '127.0.0.1')
+    DB_HOST = os.environ.get('DB_HOST', '187.127.139.63')
     DB_PORT = os.environ.get('DB_PORT', '3306')
     DB_NAME = os.environ.get('DB_NAME', 'dropnote')
     
