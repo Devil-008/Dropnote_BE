@@ -64,13 +64,27 @@ def finalize_upload(file_id):
 @files_bp.route('/upload/finalize-bundle', methods=['POST'])
 def finalize_bundle():
     data = request.json or {}
+    items = data.get('items')
     file_ids = data.get('file_ids') or []
     password = data.get('password')
     expires_in = data.get('expires_in', 10)
     max_downloads = data.get('max_downloads')
 
+    if isinstance(items, list) and len(items) > 0:
+        assembled_ids = []
+        for item in items:
+            fid = item.get('file_id')
+            total_chunks = item.get('total_chunks')
+            if not fid or total_chunks is None:
+                return jsonify({"error": "Invalid item in bundle"}), 400
+            ok, res = FileService.finalize_upload(fid, total_chunks)
+            if not ok:
+                return jsonify({"error": res}), 400
+            assembled_ids.append(fid)
+        file_ids = assembled_ids
+
     if not isinstance(file_ids, list) or len(file_ids) == 0:
-        return jsonify({"error": "Missing file_ids list"}), 400
+        return jsonify({"error": "Missing files for bundle"}), 400
 
     success, result = FileService.create_bundle_share(
         file_ids, expires_in, password, max_downloads
