@@ -9,7 +9,7 @@ BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from app import create_app, db
+from app import create_app, db, socketio
 from app.core.config import Config
 
 
@@ -18,9 +18,11 @@ class MultiFileShareTestCase(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.orig_db_uri = Config.SQLALCHEMY_DATABASE_URI
         self.orig_upload_folder = Config.UPLOAD_FOLDER
+        self.orig_redis_url = Config.REDIS_URL
 
         Config.SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
         Config.UPLOAD_FOLDER = self.temp_dir.name
+        Config.REDIS_URL = None
 
         self.app = create_app()
         self.app.config['TESTING'] = True
@@ -37,6 +39,7 @@ class MultiFileShareTestCase(unittest.TestCase):
             db.drop_all()
         Config.SQLALCHEMY_DATABASE_URI = self.orig_db_uri
         Config.UPLOAD_FOLDER = self.orig_upload_folder
+        Config.REDIS_URL = self.orig_redis_url
         self.temp_dir.cleanup()
 
     def _upload_single_raw(self, name: str, payload: bytes, mime: str):
@@ -91,6 +94,48 @@ class MultiFileShareTestCase(unittest.TestCase):
                 self.assertEqual(sorted(zf.namelist()), ['notes (1).txt', 'notes.txt'])
                 self.assertEqual(zf.read('notes.txt'), b'First file content')
                 self.assertEqual(zf.read('notes (1).txt'), b'Second duplicate name content')
+
+    def test_sender_receives_share_downloaded_notification(self):
+        f1 = self._upload_single_raw('report.txt', b'Hello sender', 'text/plain')
+        f2 = self._upload_single_raw('summary.txt', b'Bundle item', 'text/plain')
+
+        bundle_res = self.client.post(
+            '/api/files/upload/finalize-bundle',
+            json={
+                'items': [
+                    {'file_id': f1, 'total_chunks': 1},
+                    {'file_id': f2, 'total_chunks': 1},
+                ],
+                'expires_in': 10,
+            },
+        )
+        self.assertEqual(bundle_res.status_code, 200)
+        token = bundle_res.get_json()['share_token']
+
+        sio_client = socketio.test_client(self.app)
+        sio_client.emit('join_share', {'token': token})
+        sio_client.get_received()  # flush any unrelated messages
+
+        # Single bundle item download should emit is_bundle_item=True
+        with self.client.post(f'/api/files/download/{token}', json={'file_index': 0}) as single_dl:
+            self.assertEqual(single_dl.status_code, 200)
+
+        received_partial = [m for m in sio_client.get_received() if m['name'] == 'share_downloaded']
+        self.assertEqual(len(received_partial), 1)
+        self.assertEqual(received_partial[0]['args'][0]['token'], token)
+        self.assertEqual(received_partial[0]['args'][0]['file_name'], 'report.txt')
+        self.assertTrue(received_partial[0]['args'][0]['is_bundle_item'])
+
+        # Full ZIP download should emit is_bundle_item=False
+        with self.client.post(f'/api/files/download/{token}', json={}) as full_dl:
+            self.assertEqual(full_dl.status_code, 200)
+
+        received_full = [m for m in sio_client.get_received() if m['name'] == 'share_downloaded']
+        self.assertEqual(len(received_full), 1)
+        self.assertEqual(received_full[0]['args'][0]['token'], token)
+        self.assertFalse(received_full[0]['args'][0]['is_bundle_item'])
+        self.assertGreaterEqual(received_full[0]['args'][0]['download_count'], 1)
+        sio_client.disconnect()
 
 
 if __name__ == '__main__':

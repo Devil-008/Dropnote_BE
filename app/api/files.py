@@ -1,7 +1,8 @@
 from flask import Blueprint, request, jsonify, send_from_directory, send_file, current_app
 from ..services.file_service import FileService
 from ..models import DownloadLog
-from .. import db
+from .. import db, socketio
+from datetime import datetime
 import io
 import os
 
@@ -140,6 +141,22 @@ def download_file(token):
     db.session.add(log)
     db.session.commit()
 
+    def _notify_sender(downloaded_name: str, is_bundle_item: bool):
+        try:
+            socketio.emit(
+                'share_downloaded',
+                {
+                    'token': token,
+                    'file_name': downloaded_name,
+                    'download_count': share.download_count,
+                    'is_bundle_item': is_bundle_item,
+                    'downloaded_at': datetime.utcnow().isoformat() + 'Z',
+                },
+                room=f"share:{token}",
+            )
+        except Exception as e:
+            print(f"Warning: Could not emit share_downloaded event: {e}")
+
     # Individual member download from a multi-file bundle
     if file_index is not None:
         try:
@@ -151,12 +168,15 @@ def download_file(token):
         if member_bytes is None:
             return jsonify({"error": "File not found in bundle"}), 404
 
+        _notify_sender(member_name, True)
         return send_file(
             io.BytesIO(member_bytes),
             mimetype=member_mime,
             as_attachment=True,
             download_name=member_name,
         )
+
+    _notify_sender(share.file.original_name, False)
     
     directory = os.path.join(current_app.config['UPLOAD_FOLDER'], share.file.storage_path)
     response = send_from_directory(

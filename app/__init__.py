@@ -35,6 +35,9 @@ def create_app():
     CORS(app, resources={r"/api/*": {"origins": allowed_origins}}, supports_credentials=True)
     
     db.init_app(app)
+    prev_handlers = dict(socketio.server.handlers) if getattr(socketio, 'server', None) and socketio.server.handlers else None
+    if not Config.REDIS_URL:
+        socketio.server_options.pop('client_manager', None)
     socketio.init_app(app, message_queue=Config.REDIS_URL, cors_allowed_origins=allowed_origins)
 
     # Ensure upload directory exists
@@ -52,7 +55,9 @@ def create_app():
     app.register_blueprint(health_bp, url_prefix='/api/health')
     app.register_blueprint(admin_bp, url_prefix='/api/admin')
 
-    # Register WebSockets
+    # Register WebSockets (preserve handlers if create_app() is called multiple times in tests)
     from .websockets import events
+    if prev_handlers and not socketio.server.handlers:
+        socketio.server.handlers.update(prev_handlers)
 
     return app

@@ -18,9 +18,11 @@ class AdminApiTestCase(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.orig_db_uri = Config.SQLALCHEMY_DATABASE_URI
         self.orig_upload_folder = Config.UPLOAD_FOLDER
+        self.orig_redis_url = Config.REDIS_URL
 
         Config.SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
         Config.UPLOAD_FOLDER = self.temp_dir.name
+        Config.REDIS_URL = None
 
         self.app = create_app()
         self.app.config['TESTING'] = True
@@ -37,6 +39,7 @@ class AdminApiTestCase(unittest.TestCase):
             db.drop_all()
         Config.SQLALCHEMY_DATABASE_URI = self.orig_db_uri
         Config.UPLOAD_FOLDER = self.orig_upload_folder
+        Config.REDIS_URL = self.orig_redis_url
         self.temp_dir.cleanup()
 
     def _login(self):

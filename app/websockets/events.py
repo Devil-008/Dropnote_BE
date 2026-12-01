@@ -329,3 +329,21 @@ def on_screen_stop(data):
     room = screen_rooms.get(token)
     if room and room.get('presenter_sid') == request.sid:
         _handle_screen_leave(request.sid)
+
+
+# =========================================================
+# File Share Real-time Delivery Confirmation
+# =========================================================
+
+@socketio.on('join_share')
+def on_join_share(data):
+    token = str(data.get('token') or '').strip()
+    if token:
+        join_room(f"share:{token}")
+
+
+@socketio.on('leave_share')
+def on_leave_share(data):
+    token = str(data.get('token') or '').strip()
+    if token:
+        leave_room(f"share:{token}")
