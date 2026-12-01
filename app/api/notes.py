@@ -6,8 +6,11 @@ notes_bp = Blueprint('notes', __name__)
 @notes_bp.route('/', methods=['POST'])
 def create_note():
     """Creates a new collaborative note."""
-    note = NoteService.create_note()
-    return jsonify({"token": note.share_token}), 201
+    try:
+        note = NoteService.create_note()
+        return jsonify({"token": note.share_token}), 201
+    except Exception as exc:
+        return jsonify({"error": f"Failed to create note: {str(exc)}"}), 500
 
 @notes_bp.route('/<token>', methods=['GET'])
 def get_note(token):
@@ -19,7 +22,7 @@ def get_note(token):
     return jsonify({
         "token": note.share_token,
         "content": note.content,
-        "updated_at": note.updated_at.isoformat()
+        "updated_at": note.updated_at.isoformat() if note.updated_at else None
     }), 200
 
 @notes_bp.route('/<token>', methods=['DELETE'])
