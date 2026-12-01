@@ -9,6 +9,11 @@ socket_sessions = {}
 # Mapping room -> dictionary of {user_id: {user_id, color}}
 room_users = {}
 
+# Screen Share rooms: room_token -> {presenter_sid, viewers: set, allow_viewer_draw: bool, annotations: list}
+screen_rooms = {}
+# Mapping socket_id -> {room, role: 'presenter' | 'viewer'}
+screen_sids = {}
+
 LIGHT_COLORS = [
     '#38bdf8', # Sky blue
     '#f472b6', # Pink
@@ -141,6 +146,9 @@ def on_disconnect():
             
         print(f"Client {sid} ({user_id}) disconnected from room {room}")
 
+    if sid in screen_sids:
+        _handle_screen_leave(sid)
+
 @socketio.on('delete_note_broadcast')
 def on_delete_broadcast(data):
     """Notifies everyone that the note has been deleted."""
@@ -148,3 +156,176 @@ def on_delete_broadcast(data):
     if not note_token:
         return
     emit('note_deleted_broadcast', {}, room=note_token, include_self=False)
+
+
+# =========================================================
+# P2P WebRTC Screen Share Signaling + Live Annotations
+# =========================================================
+
+def _screen_room_name(token: str) -> str:
+    return f"screen:{token}"
+
+
+def _handle_screen_leave(sid: str):
+    info = screen_sids.pop(sid, None)
+    if not info:
+        return
+    token = info['room']
+    role = info['role']
+    room_name = _screen_room_name(token)
+    leave_room(room_name)
+
+    room = screen_rooms.get(token)
+    if not room:
+        return
+
+    if role == 'presenter' and room.get('presenter_sid') == sid:
+        emit('screen_ended', {'reason': 'Presenter stopped sharing'}, room=room_name, include_self=False)
+        for v_sid in list(room['viewers']):
+            screen_sids.pop(v_sid, None)
+        screen_rooms.pop(token, None)
+    elif role == 'viewer':
+        room['viewers'].discard(sid)
+        presenter_sid = room.get('presenter_sid')
+        if presenter_sid:
+            emit('screen_viewer_left', {'viewer_sid': sid}, room=presenter_sid)
+        emit('screen_viewer_count', {'count': len(room['viewers'])}, room=room_name)
+
+
+@socketio.on('screen_join')
+def on_screen_join(data):
+    token = str(data.get('token') or '').strip()
+    role = data.get('role')
+    if not token or role not in ('presenter', 'viewer'):
+        return
+
+    sid = request.sid
+    room_name = _screen_room_name(token)
+
+    if role == 'presenter':
+        existing = screen_rooms.get(token)
+        if existing and existing.get('presenter_sid') != sid:
+            # Clean up previous presenter session if re-claimed
+            old_sid = existing.get('presenter_sid')
+            if old_sid:
+                screen_sids.pop(old_sid, None)
+        screen_rooms[token] = {
+            'presenter_sid': sid,
+            'viewers': existing['viewers'] if existing else set(),
+            'allow_viewer_draw': existing['allow_viewer_draw'] if existing else False,
+            'annotations': existing['annotations'] if existing else [],
+        }
+        screen_sids[sid] = {'room': token, 'role': 'presenter'}
+        join_room(room_name)
+        room = screen_rooms[token]
+        emit('screen_room_state', {
+            'viewer_count': len(room['viewers']),
+            'allow_viewer_draw': room['allow_viewer_draw'],
+            'annotations': room['annotations'],
+        })
+        # Ask presenter to connect any waiting viewers
+        for v_sid in list(room['viewers']):
+            emit('screen_viewer_joined', {'viewer_sid': v_sid})
+        return
+
+    # Viewer joining
+    room = screen_rooms.get(token)
+    if not room or not room.get('presenter_sid'):
+        emit('screen_error', {'error': 'Screen share room not found or presenter is offline.'})
+        return
+
+    room['viewers'].add(sid)
+    screen_sids[sid] = {'room': token, 'role': 'viewer'}
+    join_room(room_name)
+
+    emit('screen_room_state', {
+        'viewer_count': len(room['viewers']),
+        'allow_viewer_draw': room['allow_viewer_draw'],
+        'annotations': room['annotations'],
+    })
+    emit('screen_viewer_count', {'count': len(room['viewers'])}, room=room_name)
+    emit('screen_viewer_joined', {'viewer_sid': sid}, room=room['presenter_sid'])
+
+
+@socketio.on('screen_signal')
+def on_screen_signal(data):
+    target_sid = data.get('target_sid')
+    signal = data.get('signal')
+    token = str(data.get('token') or '').strip()
+    if not target_sid or not signal or not token:
+        return
+    emit('screen_signal', {
+        'from_sid': request.sid,
+        'token': token,
+        'signal': signal,
+    }, room=target_sid)
+
+
+@socketio.on('screen_annotation')
+def on_screen_annotation(data):
+    token = str(data.get('token') or '').strip()
+    op = data.get('op')
+    room = screen_rooms.get(token)
+    if not room or not op:
+        return
+
+    sid = request.sid
+    is_presenter = room.get('presenter_sid') == sid
+    can_draw = is_presenter or room.get('allow_viewer_draw', False)
+    room_name = _screen_room_name(token)
+
+    if op == 'toggle_viewer_draw':
+        if not is_presenter:
+            return
+        room['allow_viewer_draw'] = bool(data.get('allow', False))
+        emit('screen_annotation_broadcast', {
+            'op': 'toggle_viewer_draw',
+            'allow': room['allow_viewer_draw'],
+        }, room=room_name)
+        return
+
+    if not can_draw:
+        return
+
+    if op == 'laser':
+        emit('screen_annotation_broadcast', {
+            'op': 'laser',
+            'laser': data.get('laser'),
+            'sender_sid': sid,
+        }, room=room_name, include_self=False)
+        return
+
+    if op == 'add':
+        item = data.get('item')
+        if not item:
+            return
+        room['annotations'].append(item)
+        if len(room['annotations']) > 500:
+            room['annotations'] = room['annotations'][-500:]
+        emit('screen_annotation_broadcast', {
+            'op': 'add',
+            'item': item,
+        }, room=room_name, include_self=False)
+    elif op == 'undo':
+        target_id = data.get('id')
+        if target_id:
+            room['annotations'] = [a for a in room['annotations'] if a.get('id') != target_id]
+        elif room['annotations']:
+            room['annotations'].pop()
+        emit('screen_annotation_broadcast', {
+            'op': 'undo',
+            'id': target_id,
+        }, room=room_name, include_self=False)
+    elif op == 'clear':
+        room['annotations'] = []
+        emit('screen_annotation_broadcast', {'op': 'clear'}, room=room_name, include_self=False)
+
+
+@socketio.on('screen_stop')
+def on_screen_stop(data):
+    token = str(data.get('token') or '').strip()
+    if not token:
+        return
+    room = screen_rooms.get(token)
+    if room and room.get('presenter_sid') == request.sid:
+        _handle_screen_leave(request.sid)
