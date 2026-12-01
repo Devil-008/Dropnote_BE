@@ -52,7 +52,10 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -87,8 +90,15 @@ jobs:
               -u "${{ github.actor }}" \
               --password-stdin
 
+            echo "Checking disk space..."
+            df -h /
+
             echo "Pulling latest Docker image..."
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:deploy-1
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:deploy-1 || {
+              echo "Initial pull failed; pruning unused Docker cache and retrying..."
+              docker image prune -af || true
+              docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:deploy-1
+            }
 
             echo "Stopping existing container..."
             docker stop ${{ env.CONTAINER_NAME }} || true
