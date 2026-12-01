@@ -44,7 +44,7 @@ class QRCode(db.Model):
 class DownloadLog(db.Model):
     __tablename__ = 'download_logs'
     
-    id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
+    id = db.Column(db.BigInteger().with_variant(db.Integer, 'sqlite'), primary_key=True, autoincrement=True)
     share_id = db.Column(db.String(36), db.ForeignKey('file_shares.id', ondelete='CASCADE'), nullable=False)
     ip_address = db.Column(db.String(45))
     user_agent = db.Column(db.Text)

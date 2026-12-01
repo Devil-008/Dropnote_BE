@@ -9,7 +9,13 @@ from .core.config import Config
 db = SQLAlchemy()
 
 # Strict origins update for extra safety (Apnar main and local dev environment)
-allowed_origins = ["http://localhost:3000", "https://dropnote.tech", "https://www.dropnote.tech"]
+allowed_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "https://dropnote.tech",
+    "https://www.dropnote.tech",
+]
 socketio = SocketIO(cors_allowed_origins=allowed_origins)
 
 def make_celery(app_name):
@@ -39,10 +45,12 @@ def create_app():
     from .api.files import files_bp
     from .api.notes import notes_bp
     from .api.health import health_bp
+    from .api.admin import admin_bp
     
     app.register_blueprint(files_bp, url_prefix='/api/files')
     app.register_blueprint(notes_bp, url_prefix='/api/notes')
     app.register_blueprint(health_bp, url_prefix='/api/health')
+    app.register_blueprint(admin_bp, url_prefix='/api/admin')
 
     # Register WebSockets
     from .websockets import events

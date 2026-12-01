@@ -4,7 +4,7 @@ from .. import db
 class CleanupJob(db.Model):
     __tablename__ = 'cleanup_jobs'
     
-    id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
+    id = db.Column(db.BigInteger().with_variant(db.Integer, 'sqlite'), primary_key=True, autoincrement=True)
     job_type = db.Column(db.String(64), nullable=False)
     status = db.Column(db.Enum('PENDING', 'RUNNING', 'COMPLETED', 'FAILED'), default='PENDING')
     items_processed = db.Column(db.Integer, default=0)
@@ -15,7 +15,7 @@ class CleanupJob(db.Model):
 class AuditLog(db.Model):
     __tablename__ = 'audit_logs'
     
-    id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
+    id = db.Column(db.BigInteger().with_variant(db.Integer, 'sqlite'), primary_key=True, autoincrement=True)
     action = db.Column(db.String(127), nullable=False)
     resource_type = db.Column(db.String(64))
     resource_id = db.Column(db.String(64))

@@ -1,0 +1,148 @@
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+
+BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
+
+from app import create_app, db
+from app.core.config import Config
+from app.models import File, FileShare, Note
+
+
+class AdminApiTestCase(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.orig_db_uri = Config.SQLALCHEMY_DATABASE_URI
+        self.orig_upload_folder = Config.UPLOAD_FOLDER
+
+        Config.SQLALCHEMY_DATABASE_URI = 'sqlite:///:memory:'
+        Config.UPLOAD_FOLDER = self.temp_dir.name
+
+        self.app = create_app()
+        self.app.config['TESTING'] = True
+        self.app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+        self.app.config['UPLOAD_FOLDER'] = self.temp_dir.name
+        self.client = self.app.test_client()
+
+        with self.app.app_context():
+            db.create_all()
+
+    def tearDown(self):
+        with self.app.app_context():
+            db.session.remove()
+            db.drop_all()
+        Config.SQLALCHEMY_DATABASE_URI = self.orig_db_uri
+        Config.UPLOAD_FOLDER = self.orig_upload_folder
+        self.temp_dir.cleanup()
+
+    def _login(self):
+        res = self.client.post(
+            '/api/admin/auth',
+            json={'email': 'admin@rupak.co.in', 'password': 'Rupak@123456'},
+        )
+        self.assertEqual(res.status_code, 200)
+        return res.get_json()['token']
+
+    def test_auth_rejects_invalid_and_protects_routes(self):
+        bad = self.client.post(
+            '/api/admin/auth',
+            json={'email': 'admin@rupak.co.in', 'password': 'wrong'},
+        )
+        self.assertEqual(bad.status_code, 401)
+
+        unauth = self.client.get('/api/admin/dashboard')
+        self.assertEqual(unauth.status_code, 401)
+
+    def test_dashboard_shares_notes_and_storage_clean(self):
+        token = self._login()
+        headers = {'Authorization': f'Bearer {token}'}
+
+        with self.app.app_context():
+            # Create one active file share and one expired file share on disk
+            active_rel = os.path.join('2026', '12', '01', 'active-file')
+            expired_rel = os.path.join('2026', '12', '01', 'expired-file')
+            orphan_rel = os.path.join('2026', '12', '01', 'orphan-folder')
+            for rel in (active_rel, expired_rel, orphan_rel):
+                os.makedirs(os.path.join(self.temp_dir.name, rel), exist_ok=True)
+            os.makedirs(os.path.join(self.temp_dir.name, 'qrcodes'), exist_ok=True)
+
+            with open(os.path.join(self.temp_dir.name, active_rel, 'original_file'), 'wb') as f:
+                f.write(b'A' * 1024)
+            with open(os.path.join(self.temp_dir.name, expired_rel, 'original_file'), 'wb') as f:
+                f.write(b'B' * 2048)
+            with open(os.path.join(self.temp_dir.name, orphan_rel, 'chunk_0'), 'wb') as f:
+                f.write(b'C' * 512)
+
+            f1 = File(
+                id='active-file',
+                original_name='report.pdf',
+                storage_path=active_rel,
+                mime_type='application/pdf',
+                size_bytes=1024,
+            )
+            f2 = File(
+                id='expired-file',
+                original_name='photo.png',
+                storage_path=expired_rel,
+                mime_type='image/png',
+                size_bytes=2048,
+            )
+            db.session.add_all([f1, f2])
+            db.session.flush()
+
+            s1 = FileShare(
+                file_id='active-file',
+                share_token='111111',
+                expires_at=datetime.utcnow() + timedelta(minutes=10),
+                is_active=True,
+            )
+            s2 = FileShare(
+                file_id='expired-file',
+                share_token='222222',
+                expires_at=datetime.utcnow() - timedelta(minutes=5),
+                is_active=True,
+            )
+            n1 = Note(share_token='333333', content={'html': '<p>Hello</p>'})
+            db.session.add_all([s1, s2, n1])
+            db.session.commit()
+
+        # Dashboard
+        dash = self.client.get('/api/admin/dashboard', headers=headers)
+        self.assertEqual(dash.status_code, 200)
+        data = dash.get_json()
+        self.assertEqual(data['traffic']['active_shares'], 1)
+        self.assertEqual(data['traffic']['expired_shares'], 1)
+        self.assertEqual(data['traffic']['total_notes'], 1)
+        self.assertGreater(data['storage']['total_disk_bytes'], 0)
+
+        # Clean expired
+        clean_exp = self.client.post('/api/admin/storage/clean', json={'mode': 'expired'}, headers=headers)
+        self.assertEqual(clean_exp.status_code, 200)
+        self.assertEqual(clean_exp.get_json()['items_processed'], 1)
+
+        # Clean orphans
+        clean_orp = self.client.post('/api/admin/storage/clean', json={'mode': 'orphans'}, headers=headers)
+        self.assertEqual(clean_orp.status_code, 200)
+        self.assertGreaterEqual(clean_orp.get_json()['items_processed'], 1)
+
+        # Delete note
+        del_note = self.client.delete('/api/admin/notes/333333', headers=headers)
+        self.assertEqual(del_note.status_code, 200)
+
+        # Wipe all storage
+        clean_all = self.client.post('/api/admin/storage/clean', json={'mode': 'all'}, headers=headers)
+        self.assertEqual(clean_all.status_code, 200)
+        self.assertEqual(clean_all.get_json()['items_processed'], 1)
+
+        # Verify logs
+        logs = self.client.get('/api/admin/logs', headers=headers)
+        self.assertEqual(logs.status_code, 200)
+        self.assertGreaterEqual(len(logs.get_json()['cleanup_jobs']), 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

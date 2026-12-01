@@ -1,6 +1,9 @@
 import os
 import uuid
 import hashlib
+import json
+import shutil
+import zipfile
 import bcrypt
 import qrcode
 import io
@@ -151,3 +154,138 @@ class FileService:
         if not password:
             return False
         return bcrypt.checkpw(password.encode('utf-8'), share.password_hash.encode('utf-8'))
+
+    @staticmethod
+    def _unique_arcname(name: str, used: set[str]) -> str:
+        safe = os.path.basename(name or 'file').strip() or 'file'
+        if safe not in used:
+            used.add(safe)
+            return safe
+        stem, ext = os.path.splitext(safe)
+        counter = 1
+        while True:
+            candidate = f"{stem} ({counter}){ext}"
+            if candidate not in used:
+                used.add(candidate)
+                return candidate
+            counter += 1
+
+    @staticmethod
+    def create_bundle_share(file_ids, expires_in_minutes=10, password=None, max_downloads=None):
+        if not file_ids:
+            return False, "No files provided"
+
+        if len(file_ids) == 1:
+            share = FileService.create_share(file_ids[0], expires_in_minutes, password, max_downloads)
+            return True, share
+
+        records = []
+        for fid in file_ids:
+            rec = db.session.get(File, fid)
+            if not rec:
+                return False, f"File {fid} not found"
+            records.append(rec)
+
+        bundle_id = str(uuid.uuid4())
+        now = datetime.utcnow()
+        relative_dir = os.path.join(
+            now.strftime('%Y'),
+            now.strftime('%m'),
+            now.strftime('%d'),
+            bundle_id,
+        )
+        bundle_dir = os.path.join(current_app.config['UPLOAD_FOLDER'], relative_dir)
+        os.makedirs(bundle_dir, exist_ok=True)
+        zip_path = os.path.join(bundle_dir, "original_file")
+
+        used_names: set[str] = set()
+        manifest_items = []
+        total_raw_bytes = 0
+
+        with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            for idx, rec in enumerate(records):
+                src_dir = os.path.join(current_app.config['UPLOAD_FOLDER'], rec.storage_path)
+                src_file = os.path.join(src_dir, "original_file")
+                if not os.path.exists(src_file):
+                    return False, f"Missing uploaded file for {rec.original_name}"
+                arcname = FileService._unique_arcname(rec.original_name, used_names)
+                zf.write(src_file, arcname=arcname)
+                total_raw_bytes += rec.size_bytes or os.path.getsize(src_file)
+                manifest_items.append({
+                    'index': idx,
+                    'name': arcname,
+                    'size': rec.size_bytes or os.path.getsize(src_file),
+                    'mime': rec.mime_type or 'application/octet-stream',
+                })
+
+        manifest_path = os.path.join(bundle_dir, "manifest.json")
+        with open(manifest_path, 'w', encoding='utf-8') as mf:
+            json.dump(manifest_items, mf)
+
+        sha256_hash = hashlib.sha256()
+        with open(zip_path, "rb") as f:
+            for byte_block in iter(lambda: f.read(65536), b""):
+                sha256_hash.update(byte_block)
+
+        zip_size = os.path.getsize(zip_path)
+        bundle_name = f"DropNote_{len(records)}_Files.zip"
+        bundle_file = File(
+            id=bundle_id,
+            original_name=bundle_name,
+            storage_path=relative_dir,
+            mime_type='application/zip',
+            size_bytes=zip_size,
+            checksum_sha256=sha256_hash.hexdigest(),
+        )
+        db.session.add(bundle_file)
+
+        # Clean up individual temporary file records and directories
+        for rec in records:
+            old_dir = os.path.join(current_app.config['UPLOAD_FOLDER'], rec.storage_path)
+            if os.path.exists(old_dir):
+                shutil.rmtree(old_dir, ignore_errors=True)
+            db.session.delete(rec)
+
+        db.session.commit()
+
+        share = FileService.create_share(bundle_id, expires_in_minutes, password, max_downloads)
+        return True, share
+
+    @staticmethod
+    def get_bundle_manifest(share):
+        if not share or not share.file:
+            return None
+        manifest_path = os.path.join(
+            current_app.config['UPLOAD_FOLDER'],
+            share.file.storage_path,
+            'manifest.json',
+        )
+        if not os.path.exists(manifest_path):
+            return None
+        try:
+            with open(manifest_path, 'r', encoding='utf-8') as mf:
+                return json.load(mf)
+        except Exception:
+            return None
+
+    @staticmethod
+    def read_bundle_member(share, file_index: int):
+        manifest = FileService.get_bundle_manifest(share)
+        if not manifest:
+            return None, None, None
+        item = next((m for m in manifest if m.get('index') == file_index), None)
+        if not item:
+            return None, None, None
+        zip_path = os.path.join(
+            current_app.config['UPLOAD_FOLDER'],
+            share.file.storage_path,
+            'original_file',
+        )
+        if not os.path.exists(zip_path):
+            return None, None, None
+        zf = zipfile.ZipFile(zip_path, 'r')
+        try:
+            data = zf.read(item['name'])
+            return data, item['name'], item.get('mime', 'application/octet-stream')
+        finally:
+            zf.close()

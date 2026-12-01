@@ -43,3 +43,7 @@ class Config:
     RATE_LIMIT_REDIS_URL = REDIS_URL
     BCRYPT_LOG_ROUNDS = 12
     FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://dropnote.tech')
+
+    # Admin Panel Credentials (not stored in .env)
+    ADMIN_EMAIL = 'admin@rupak.co.in'
+    ADMIN_PASSWORD = 'Rupak@123456'

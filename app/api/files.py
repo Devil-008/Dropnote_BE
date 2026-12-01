@@ -1,7 +1,8 @@
-from flask import Blueprint, request, jsonify, send_from_directory, current_app
+from flask import Blueprint, request, jsonify, send_from_directory, send_file, current_app
 from ..services.file_service import FileService
 from ..models import DownloadLog
 from .. import db
+import io
 import os
 
 files_bp = Blueprint('files', __name__)
@@ -59,24 +60,54 @@ def finalize_upload(file_id):
         "expires_at": share.expires_at.isoformat()
     }), 200
 
+
+@files_bp.route('/upload/finalize-bundle', methods=['POST'])
+def finalize_bundle():
+    data = request.json or {}
+    file_ids = data.get('file_ids') or []
+    password = data.get('password')
+    expires_in = data.get('expires_in', 10)
+    max_downloads = data.get('max_downloads')
+
+    if not isinstance(file_ids, list) or len(file_ids) == 0:
+        return jsonify({"error": "Missing file_ids list"}), 400
+
+    success, result = FileService.create_bundle_share(
+        file_ids, expires_in, password, max_downloads
+    )
+    if not success:
+        return jsonify({"error": result}), 400
+
+    share = result
+    return jsonify({
+        "share_token": share.share_token,
+        "share_url": f"/s/{share.share_token}",
+        "expires_at": share.expires_at.isoformat()
+    }), 200
+
 @files_bp.route('/info/<token>', methods=['GET'])
 def get_share_info(token):
     share = FileService.get_share_by_token(token)
     if not share:
         return jsonify({"error": "Share not found"}), 404
-        
+
+    manifest = FileService.get_bundle_manifest(share)
     return jsonify({
         "name": share.file.original_name,
         "size": share.file.size_bytes,
         "expires_at": share.expires_at.isoformat(),
         "requires_password": share.password_hash is not None,
-        "download_count": share.download_count
+        "download_count": share.download_count,
+        "is_bundle": manifest is not None,
+        "file_count": len(manifest) if manifest else 1,
+        "files": manifest or [],
     }), 200
 
 @files_bp.route('/download/<token>', methods=['POST'])
 def download_file(token):
     data = request.json or {}
     password = data.get('password')
+    file_index = data.get('file_index')
     
     share = FileService.get_share_by_token(token)
     if not share:
@@ -94,6 +125,24 @@ def download_file(token):
     share.download_count += 1
     db.session.add(log)
     db.session.commit()
+
+    # Individual member download from a multi-file bundle
+    if file_index is not None:
+        try:
+            idx = int(file_index)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid file_index"}), 400
+
+        member_bytes, member_name, member_mime = FileService.read_bundle_member(share, idx)
+        if member_bytes is None:
+            return jsonify({"error": "File not found in bundle"}), 404
+
+        return send_file(
+            io.BytesIO(member_bytes),
+            mimetype=member_mime,
+            as_attachment=True,
+            download_name=member_name,
+        )
     
     directory = os.path.join(current_app.config['UPLOAD_FOLDER'], share.file.storage_path)
     response = send_from_directory(
