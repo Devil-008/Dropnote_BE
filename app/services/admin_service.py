@@ -177,6 +177,7 @@ class AdminService:
 
     @staticmethod
     def get_dashboard_stats():
+        NoteService.purge_expired_notes()
         now = datetime.utcnow()
         shares = FileShare.query.all()
         notes = Note.query.all()
@@ -299,6 +300,7 @@ class AdminService:
 
     @staticmethod
     def list_notes(search: str = ''):
+        NoteService.purge_expired_notes()
         query = Note.query.order_by(Note.updated_at.desc())
         if search:
             like = f"%{search.strip()}%"
@@ -317,8 +319,9 @@ class AdminService:
                 'token': n.share_token,
                 'online_users': online_count,
                 'content_length': len(content_str),
-                'created_at': n.created_at.isoformat() if n.created_at else None,
-                'updated_at': n.updated_at.isoformat() if n.updated_at else None,
+                'created_at': NoteService.utc_iso(n.created_at),
+                'updated_at': NoteService.utc_iso(n.updated_at),
+                'expires_at': NoteService.utc_iso(n.expires_at),
             })
         return result
 
@@ -379,6 +382,9 @@ class AdminService:
                     else:
                         db.session.delete(share)
                     items_processed += 1
+
+                expired_notes = NoteService.purge_expired_notes()
+                items_processed += len(expired_notes)
 
             elif mode == 'orphans':
                 known_rel_paths = {os.path.normpath(f.storage_path) for f in File.query.all()}

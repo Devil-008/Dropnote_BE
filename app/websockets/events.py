@@ -35,6 +35,11 @@ def on_join(data):
         return
 
     sid = request.sid
+    note = NoteService.mark_active(note_token)
+    if not note:
+        emit('note_deleted_broadcast', {'reason': 'expired'})
+        return
+
     join_room(note_token)
     
     initials = data.get('initials') or '??'
@@ -74,7 +79,10 @@ def on_note_update(data):
         return
 
     # Update content in DB
-    NoteService.update_note_content(note_token, content)
+    updated_note = NoteService.update_note_content(note_token, content)
+    if not updated_note:
+        emit('note_deleted_broadcast', {'reason': 'expired'}, room=note_token)
+        return
     
     # Broadcast change to others in the same room (token)
     emit('note_broadcast', {'content': content}, room=note_token, include_self=False)
@@ -104,6 +112,7 @@ def on_leave(data):
             del room_users[note_token][user_id]
             if not room_users[note_token]:
                 del room_users[note_token]
+                NoteService.schedule_expiry_on_empty(note_token)
                 
     users = list(room_users[note_token].values()) if note_token in room_users else []
     emit('presence_update', {
@@ -132,6 +141,7 @@ def on_disconnect():
             del room_users[room][user_id]
             if not room_users[room]:
                 del room_users[room]
+                NoteService.schedule_expiry_on_empty(room)
                 
         # Broadcast presence update to remaining users in the room
         if room in room_users:

@@ -4,6 +4,7 @@ from datetime import datetime
 from flask import current_app
 from .. import celery, db
 from ..models import FileShare, File, CleanupJob
+from ..services.note_service import NoteService
 
 @celery.task
 def delete_share_task(share_id):
@@ -56,11 +57,20 @@ def cleanup_expired_shares():
             db.session.delete(file_record)
         count += 1
         
+    expired_notes = NoteService.purge_expired_notes()
+    count += len(expired_notes)
+
     job.status = "COMPLETED"
     job.items_processed = count
     job.finished_at = datetime.utcnow()
     db.session.commit()
-    return f"Cleaned up {count} shares"
+    return f"Cleaned up {count} items (shares + expired notes)"
+
+
+@celery.task
+def cleanup_expired_notes():
+    deleted_tokens = NoteService.purge_expired_notes()
+    return f"Cleaned up {len(deleted_tokens)} inactive notes"
 
 @celery.task
 def virus_scan_file(file_id):
