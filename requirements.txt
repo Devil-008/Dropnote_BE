@@ -14,3 +14,4 @@ bcrypt
 qrcode
 clamd
 pillow
+simple-websocket

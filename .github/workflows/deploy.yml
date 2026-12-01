@@ -10,6 +10,7 @@ env:
   IMAGE_NAME: devil-008/dropnote-backend
   CONTAINER_NAME: dropnote-backend
   PORT: 3012
+  CONTAINER_PORT: 5005
 
 jobs:
 
@@ -78,42 +79,49 @@ jobs:
             set -e
 
             echo "======================================"
-            echo "Starting deployment..."
+            echo "Starting DropNote backend deployment..."
             echo "======================================"
 
-            # Login to GHCR
+            echo "Logging into GHCR..."
             echo "${{ secrets.GHCR_PAT }}" | docker login ghcr.io \
               -u "${{ github.actor }}" \
               --password-stdin
 
             echo "Pulling latest Docker image..."
-
             docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:deploy-1
 
             echo "Stopping existing container..."
-
             docker stop ${{ env.CONTAINER_NAME }} || true
 
             echo "Removing existing container..."
-
             docker rm ${{ env.CONTAINER_NAME }} || true
 
-            echo "Starting new container..."
+            mkdir -p /root/dropnote/uploads
 
+            echo "Starting new container..."
             docker run -d \
               --name ${{ env.CONTAINER_NAME }} \
               --restart unless-stopped \
-              -p ${{ env.PORT }}:5000 \
-              --env-file /root/tazaura/tazaura_be/.env \
-              -v /root/tazaura/uploads:/app/uploads \
+              --add-host=host.docker.internal:host-gateway \
+              -p ${{ env.PORT }}:${{ env.CONTAINER_PORT }} \
+              --env-file /root/dropnote/dropnote_be/.env \
+              -v /root/dropnote/uploads:/app/storage/uploads \
               ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:deploy-1
 
-            echo "Checking container status..."
+            echo "Waiting for API..."
+            sleep 4
 
+            echo "Running health check..."
+            curl --fail --retry 6 --retry-delay 3 \
+              http://127.0.0.1:${{ env.PORT }}/api/health/
+
+            echo ""
+            echo "Checking container status..."
             docker ps --filter "name=${{ env.CONTAINER_NAME }}"
 
-            echo "======================================"
-            echo "Deployment completed successfully!"
-            echo "======================================"
-
+            echo "Cleaning unused images..."
             docker image prune -f
+
+            echo "======================================"
+            echo "Backend deployment completed successfully!"
+            echo "======================================"
