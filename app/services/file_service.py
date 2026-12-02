@@ -82,7 +82,7 @@ class FileService:
         return True, file_record
 
     @staticmethod
-    def create_share(file_id, expires_in_minutes=10, password=None, max_downloads=None):
+    def create_share(file_id, expires_in_minutes=10, password=None, max_downloads=None, is_e2ee=False):
         # Enforce max 10 minutes duration
         expires_in_minutes = min(expires_in_minutes, 10)
         
@@ -140,8 +140,29 @@ class FileService:
         )
         db.session.add(new_qr)
         db.session.commit()
-        
+
+        if is_e2ee and new_share.file:
+            e2ee_flag_path = os.path.join(
+                current_app.config['UPLOAD_FOLDER'],
+                new_share.file.storage_path,
+                'e2ee.flag',
+            )
+            os.makedirs(os.path.dirname(e2ee_flag_path), exist_ok=True)
+            with open(e2ee_flag_path, 'w', encoding='utf-8') as ef:
+                ef.write('1')
+
         return new_share
+
+    @staticmethod
+    def is_e2ee_share(share) -> bool:
+        if not share or not share.file:
+            return False
+        flag_path = os.path.join(
+            current_app.config['UPLOAD_FOLDER'],
+            share.file.storage_path,
+            'e2ee.flag',
+        )
+        return os.path.exists(flag_path)
 
     @staticmethod
     def get_share_by_token(token):
@@ -171,12 +192,12 @@ class FileService:
             counter += 1
 
     @staticmethod
-    def create_bundle_share(file_ids, expires_in_minutes=10, password=None, max_downloads=None):
+    def create_bundle_share(file_ids, expires_in_minutes=10, password=None, max_downloads=None, is_e2ee=False):
         if not file_ids:
             return False, "No files provided"
 
         if len(file_ids) == 1:
-            share = FileService.create_share(file_ids[0], expires_in_minutes, password, max_downloads)
+            share = FileService.create_share(file_ids[0], expires_in_minutes, password, max_downloads, is_e2ee=is_e2ee)
             return True, share
 
         records = []
@@ -248,7 +269,7 @@ class FileService:
 
         db.session.commit()
 
-        share = FileService.create_share(bundle_id, expires_in_minutes, password, max_downloads)
+        share = FileService.create_share(bundle_id, expires_in_minutes, password, max_downloads, is_e2ee=is_e2ee)
         return True, share
 
     @staticmethod

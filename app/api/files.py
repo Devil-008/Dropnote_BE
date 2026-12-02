@@ -45,6 +45,7 @@ def finalize_upload(file_id):
     password = data.get('password')
     expires_in = data.get('expires_in', 10) # Default to 10 minutes
     max_downloads = data.get('max_downloads')
+    is_e2ee = bool(data.get('is_e2ee', False))
     
     if total_chunks is None:
         return jsonify({"error": "Missing total chunks"}), 400
@@ -53,12 +54,13 @@ def finalize_upload(file_id):
     if not success:
         return jsonify({"error": result}), 400
         
-    share = FileService.create_share(file_id, expires_in, password, max_downloads)
+    share = FileService.create_share(file_id, expires_in, password, max_downloads, is_e2ee=is_e2ee)
     
     return jsonify({
         "share_token": share.share_token,
         "share_url": f"/s/{share.share_token}",
-        "expires_at": share.expires_at.isoformat()
+        "expires_at": share.expires_at.isoformat(),
+        "is_e2ee": is_e2ee,
     }), 200
 
 
@@ -70,6 +72,7 @@ def finalize_bundle():
     password = data.get('password')
     expires_in = data.get('expires_in', 10)
     max_downloads = data.get('max_downloads')
+    is_e2ee = bool(data.get('is_e2ee', False))
 
     if isinstance(items, list) and len(items) > 0:
         assembled_ids = []
@@ -88,7 +91,7 @@ def finalize_bundle():
         return jsonify({"error": "Missing files for bundle"}), 400
 
     success, result = FileService.create_bundle_share(
-        file_ids, expires_in, password, max_downloads
+        file_ids, expires_in, password, max_downloads, is_e2ee=is_e2ee
     )
     if not success:
         return jsonify({"error": result}), 400
@@ -97,7 +100,8 @@ def finalize_bundle():
     return jsonify({
         "share_token": share.share_token,
         "share_url": f"/s/{share.share_token}",
-        "expires_at": share.expires_at.isoformat()
+        "expires_at": share.expires_at.isoformat(),
+        "is_e2ee": is_e2ee,
     }), 200
 
 @files_bp.route('/info/<token>', methods=['GET'])
@@ -112,6 +116,7 @@ def get_share_info(token):
         "size": share.file.size_bytes,
         "expires_at": share.expires_at.isoformat(),
         "requires_password": share.password_hash is not None,
+        "is_e2ee": FileService.is_e2ee_share(share),
         "download_count": share.download_count,
         "is_bundle": manifest is not None,
         "file_count": len(manifest) if manifest else 1,

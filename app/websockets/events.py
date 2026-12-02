@@ -1,8 +1,10 @@
+from datetime import datetime
+import random
+import uuid
 from flask import request
 from flask_socketio import emit, join_room, leave_room
 from .. import socketio
 from ..services.note_service import NoteService
-import random
 
 # Mapping socket_id -> {room, user_id, color}
 socket_sessions = {}
@@ -35,11 +37,20 @@ def on_join(data):
         return
 
     sid = request.sid
-    note = NoteService.mark_active(note_token)
+    note = NoteService.get_note_by_token(note_token)
     if not note:
         emit('note_deleted_broadcast', {'reason': 'expired'})
         return
 
+    if not NoteService.verify_note_access(
+        note,
+        access_token=data.get('access_token'),
+        password=data.get('password'),
+    ):
+        emit('note_error', {'error': 'Passcode required', 'locked': True})
+        return
+
+    note = NoteService.mark_active(note_token) or note
     join_room(note_token)
     
     initials = data.get('initials') or '??'
@@ -49,7 +60,8 @@ def on_join(data):
         'room': note_token,
         'user_id': user_id,
         'color': color,
-        'initials': initials
+        'initials': initials,
+        'authorized': True,
     }
     
     if note_token not in room_users:
@@ -77,6 +89,20 @@ def on_note_update(data):
     
     if not note_token or content is None:
         return
+
+    session_info = socket_sessions.get(request.sid)
+    if not (session_info and session_info.get('room') == note_token and session_info.get('authorized')):
+        note = NoteService.get_note_by_token(note_token)
+        if not note:
+            emit('note_deleted_broadcast', {'reason': 'expired'})
+            return
+        if not NoteService.verify_note_access(
+            note,
+            access_token=data.get('access_token'),
+            password=data.get('password'),
+        ):
+            emit('note_error', {'error': 'Passcode required', 'locked': True})
+            return
 
     # Update content in DB
     updated_note = NoteService.update_note_content(note_token, content)
@@ -224,6 +250,7 @@ def on_screen_join(data):
             'viewers': existing['viewers'] if existing else set(),
             'allow_viewer_draw': existing['allow_viewer_draw'] if existing else False,
             'annotations': existing['annotations'] if existing else [],
+            'messages': existing['messages'] if existing else [],
         }
         screen_sids[sid] = {'room': token, 'role': 'presenter'}
         join_room(room_name)
@@ -232,6 +259,7 @@ def on_screen_join(data):
             'viewer_count': len(room['viewers']),
             'allow_viewer_draw': room['allow_viewer_draw'],
             'annotations': room['annotations'],
+            'messages': room['messages'],
         })
         # Ask presenter to connect any waiting viewers
         for v_sid in list(room['viewers']):
@@ -252,6 +280,7 @@ def on_screen_join(data):
         'viewer_count': len(room['viewers']),
         'allow_viewer_draw': room['allow_viewer_draw'],
         'annotations': room['annotations'],
+        'messages': room['messages'],
     })
     emit('screen_viewer_count', {'count': len(room['viewers'])}, room=room_name)
     emit('screen_viewer_joined', {'viewer_sid': sid}, room=room['presenter_sid'])
@@ -339,6 +368,40 @@ def on_screen_stop(data):
     room = screen_rooms.get(token)
     if room and room.get('presenter_sid') == request.sid:
         _handle_screen_leave(request.sid)
+
+
+@socketio.on('screen_chat')
+def on_screen_chat(data):
+    token = str(data.get('token') or '').strip()
+    text = str(data.get('text') or '').strip()
+    if not token or not text:
+        return {'ok': False, 'error': 'Missing token or text'}
+
+    sid = request.sid
+    session = screen_sids.get(sid)
+    room = screen_rooms.get(token)
+    if not session or session.get('room') != token or not room:
+        return {'ok': False, 'error': 'Not joined in active screen room'}
+
+    role = session.get('role', 'viewer')
+    sender_name = str(data.get('sender_name') or '').strip()[:32]
+    if not sender_name:
+        sender_name = 'Presenter' if role == 'presenter' else f"Viewer {sid[:4]}"
+
+    msg = {
+        'id': str(data.get('client_id') or uuid.uuid4()),
+        'sender_sid': sid,
+        'sender_name': sender_name,
+        'role': role,
+        'text': text[:500],
+        'timestamp': datetime.utcnow().isoformat() + 'Z',
+    }
+    room.setdefault('messages', []).append(msg)
+    if len(room['messages']) > 100:
+        room['messages'] = room['messages'][-100:]
+
+    emit('screen_chat_message', msg, room=_screen_room_name(token))
+    return {'ok': True, 'message': msg}
 
 
 # =========================================================

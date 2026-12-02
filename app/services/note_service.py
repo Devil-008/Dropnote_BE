@@ -1,5 +1,8 @@
 from datetime import datetime, timedelta
 import random
+import bcrypt
+from flask import current_app
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from sqlalchemy import or_
 from .. import db, socketio
 from ..models import Note
@@ -7,6 +10,8 @@ from ..models import Note
 
 class NoteService:
     INACTIVITY_TTL = timedelta(minutes=30)
+    ACCESS_SALT = 'dropnote-note-access'
+    ACCESS_MAX_AGE = 43200  # 12 hours
 
     @staticmethod
     def utc_iso(dt: datetime | None):
@@ -67,8 +72,8 @@ class NoteService:
         return tokens
 
     @classmethod
-    def create_note(cls):
-        """Creates a new note with a unique 6-digit token and 30-min fallback TTL."""
+    def create_note(cls, password: str | None = None):
+        """Creates a new note with a unique 6-digit token, optional passcode, and 30-min fallback TTL."""
         cls.purge_expired_notes()
 
         while True:
@@ -76,10 +81,18 @@ class NoteService:
             if not Note.query.filter_by(share_token=share_token).first():
                 break
 
+        password_hash = None
+        cleaned_pw = (password or '').strip()
+        if cleaned_pw:
+            password_hash = bcrypt.hashpw(
+                cleaned_pw.encode('utf-8'), bcrypt.gensalt()
+            ).decode('utf-8')
+
         now = datetime.utcnow()
         new_note = Note(
             share_token=share_token,
             content={"html": ""},
+            password_hash=password_hash,
             created_at=now,
             updated_at=now,
             expires_at=now + cls.INACTIVITY_TTL,
@@ -87,6 +100,47 @@ class NoteService:
         db.session.add(new_note)
         db.session.commit()
         return new_note
+
+    @staticmethod
+    def validate_password(note: Note, password: str | None) -> bool:
+        if not note or not note.password_hash:
+            return True
+        if not password:
+            return False
+        try:
+            return bcrypt.checkpw(
+                password.encode('utf-8'), note.password_hash.encode('utf-8')
+            )
+        except Exception:
+            return False
+
+    @classmethod
+    def generate_access_token(cls, share_token: str) -> str:
+        serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
+        return serializer.dumps({'token': share_token}, salt=cls.ACCESS_SALT)
+
+    @classmethod
+    def verify_access_token(cls, share_token: str, access_token: str | None) -> bool:
+        if not access_token:
+            return False
+        serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
+        try:
+            data = serializer.loads(
+                access_token, salt=cls.ACCESS_SALT, max_age=cls.ACCESS_MAX_AGE
+            )
+            return data.get('token') == share_token
+        except (BadSignature, SignatureExpired):
+            return False
+
+    @classmethod
+    def verify_note_access(
+        cls, note: Note, access_token: str | None = None, password: str | None = None
+    ) -> bool:
+        if not note.password_hash:
+            return True
+        if cls.verify_access_token(note.share_token, access_token):
+            return True
+        return cls.validate_password(note, password)
 
     @classmethod
     def get_note_by_token(cls, token):

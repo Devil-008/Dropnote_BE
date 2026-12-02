@@ -98,6 +98,45 @@ class NoteCloseExpiryTestCase(unittest.TestCase):
             self.assertIsNotNone(note.expires_at)
             self.assertGreater(note.expires_at, datetime.utcnow() + timedelta(minutes=25))
 
+    def test_locked_note_requires_passcode_and_unlocks(self):
+        create_res = self.client.post('/api/notes/', json={'password': 'secret-pin'})
+        self.assertEqual(create_res.status_code, 201)
+        data = create_res.get_json()
+        token = data['token']
+        self.assertTrue(data['requires_password'])
+        self.assertTrue(bool(data.get('access_token')))
+
+        # Without access token -> 401 locked
+        unauth = self.client.get(f'/api/notes/{token}')
+        self.assertEqual(unauth.status_code, 401)
+        self.assertTrue(unauth.get_json().get('locked'))
+
+        # Wrong passcode -> 401
+        bad_unlock = self.client.post(f'/api/notes/{token}/unlock', json={'password': 'wrong'})
+        self.assertEqual(bad_unlock.status_code, 401)
+
+        # Correct passcode -> 200 + access_token
+        good_unlock = self.client.post(f'/api/notes/{token}/unlock', json={'password': 'secret-pin'})
+        self.assertEqual(good_unlock.status_code, 200)
+        access = good_unlock.get_json()['access_token']
+
+        # Unauthorized socket join rejected
+        sio_bad = socketio.test_client(self.app)
+        sio_bad.emit('join_note', {'token': token, 'user_id': 'u_bad', 'initials': 'XX'})
+        bad_msgs = sio_bad.get_received()
+        self.assertTrue(any(m['name'] == 'note_error' and m['args'][0].get('locked') for m in bad_msgs))
+        sio_bad.disconnect()
+
+        # Authorized socket join + update succeeds
+        sio_ok = socketio.test_client(self.app)
+        sio_ok.emit('join_note', {'token': token, 'user_id': 'u_ok', 'initials': 'OK', 'access_token': access})
+        sio_ok.emit('note_update', {'token': token, 'content': {'html': '<p>Unlocked</p>'}})
+        sio_ok.disconnect()
+
+        get_ok = self.client.get(f'/api/notes/{token}', headers={'X-Note-Access': access})
+        self.assertEqual(get_ok.status_code, 200)
+        self.assertEqual(get_ok.get_json()['content']['html'], '<p>Unlocked</p>')
+
 
 if __name__ == '__main__':
     unittest.main()

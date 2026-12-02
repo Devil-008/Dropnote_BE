@@ -44,6 +44,12 @@ class Config:
     BCRYPT_LOG_ROUNDS = 12
     FRONTEND_URL = os.environ.get('FRONTEND_URL', 'https://dropnote.tech')
 
+    # WebRTC TURN Relay Configuration (Optional, for strict mobile 4G/5G NATs)
+    TURN_URLS = os.environ.get('TURN_URLS', '')
+    TURN_USERNAME = os.environ.get('TURN_USERNAME', '')
+    TURN_CREDENTIAL = os.environ.get('TURN_CREDENTIAL', '')
+    TURN_SHARED_SECRET = os.environ.get('TURN_SHARED_SECRET', '')
+
     # Admin Panel Credentials (not stored in .env)
     ADMIN_EMAIL = 'admin@rupak.co.in'
     ADMIN_PASSWORD = 'Rupak@123456'

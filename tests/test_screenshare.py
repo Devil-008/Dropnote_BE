@@ -82,6 +82,24 @@ class ScreenShareSignalingTestCase(unittest.TestCase):
         p_allowed = self.presenter.get_received()
         self.assertTrue(any(m['name'] == 'screen_annotation_broadcast' and m['args'][0]['op'] == 'add' for m in p_allowed))
 
+        # Presenter sends ephemeral chat -> viewer receives broadcast
+        self.presenter.emit('screen_chat', {'token': token, 'text': 'Check line 42', 'sender_name': 'Host'})
+        v_chat = self.viewer.get_received()
+        self.assertTrue(
+            any(
+                m['name'] == 'screen_chat_message'
+                and m['args'][0]['text'] == 'Check line 42'
+                and m['args'][0]['sender_name'] == 'Host'
+                for m in v_chat
+            )
+        )
+
+        # ICE config endpoint returns STUN/TURN config
+        http_client = self.app.test_client()
+        ice_res = http_client.get('/api/health/ice')
+        self.assertEqual(ice_res.status_code, 200)
+        self.assertTrue(len(ice_res.get_json()['iceServers']) >= 1)
+
         # Stop sharing notifies viewer
         self.presenter.emit('screen_stop', {'token': token})
         v_end = self.viewer.get_received()

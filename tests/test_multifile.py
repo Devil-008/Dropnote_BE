@@ -137,6 +137,20 @@ class MultiFileShareTestCase(unittest.TestCase):
         self.assertGreaterEqual(received_full[0]['args'][0]['download_count'], 1)
         sio_client.disconnect()
 
+    def test_e2ee_flag_in_finalize_and_info(self):
+        fid = self._upload_single_raw('secret.bin', b'DNENC1dummycipher', 'application/octet-stream')
+        fin_res = self.client.post(
+            f'/api/files/upload/finalize/{fid}',
+            json={'total_chunks': 1, 'expires_in': 10, 'is_e2ee': True},
+        )
+        self.assertEqual(fin_res.status_code, 200)
+        fin_data = fin_res.get_json()
+        self.assertTrue(fin_data['is_e2ee'])
+
+        info_res = self.client.get(f"/api/files/info/{fin_data['share_token']}")
+        self.assertEqual(info_res.status_code, 200)
+        self.assertTrue(info_res.get_json()['is_e2ee'])
+
 
 if __name__ == '__main__':
     unittest.main()
