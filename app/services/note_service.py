@@ -12,6 +12,7 @@ class NoteService:
     INACTIVITY_TTL = timedelta(minutes=30)
     ACCESS_SALT = 'dropnote-note-access'
     ACCESS_MAX_AGE = 43200  # 12 hours
+    BOARD_TITLE_MARKER = '__whiteboard__'
 
     @staticmethod
     def utc_iso(dt: datetime | None):
@@ -23,7 +24,7 @@ class NoteService:
     def _get_active_note_tokens() -> set[str]:
         try:
             from ..websockets import events
-            return set(events.room_users.keys())
+            return set(events.room_users.keys()) | set(events.board_users.keys())
         except Exception:
             return set()
 
@@ -59,21 +60,31 @@ class NoteService:
         if not expired_notes:
             return []
 
-        tokens = [n.share_token for n in expired_notes]
+        board_tokens = [
+            n.share_token for n in expired_notes if n.title == cls.BOARD_TITLE_MARKER
+        ]
+        note_tokens = [
+            n.share_token for n in expired_notes if n.title != cls.BOARD_TITLE_MARKER
+        ]
         for note in expired_notes:
             db.session.delete(note)
         db.session.commit()
 
-        for tok in tokens:
+        for tok in note_tokens:
             try:
                 socketio.emit('note_deleted_broadcast', {'reason': 'expired'}, room=tok)
             except Exception:
                 pass
-        return tokens
+        for tok in board_tokens:
+            try:
+                socketio.emit('board_deleted_broadcast', {'reason': 'expired'}, room=f"board:{tok}")
+            except Exception:
+                pass
+        return note_tokens + board_tokens
 
     @classmethod
-    def create_note(cls, password: str | None = None):
-        """Creates a new note with a unique 6-digit token, optional passcode, and 30-min fallback TTL."""
+    def create_note(cls, password: str | None = None, title: str | None = None, initial_content=None):
+        """Creates a new note/board with a unique 6-digit token, optional passcode, and 30-min fallback TTL."""
         cls.purge_expired_notes()
 
         while True:
@@ -90,8 +101,9 @@ class NoteService:
 
         now = datetime.utcnow()
         new_note = Note(
+            title=title,
             share_token=share_token,
-            content={"html": ""},
+            content=initial_content if initial_content is not None else {"html": ""},
             password_hash=password_hash,
             created_at=now,
             updated_at=now,
@@ -100,6 +112,15 @@ class NoteService:
         db.session.add(new_note)
         db.session.commit()
         return new_note
+
+    @classmethod
+    def create_board(cls, password: str | None = None):
+        """Creates a new collaborative whiteboard room with 30-min post-close TTL."""
+        return cls.create_note(
+            password=password,
+            title=cls.BOARD_TITLE_MARKER,
+            initial_content={"kind": "whiteboard", "elements": []},
+        )
 
     @staticmethod
     def validate_password(note: Note, password: str | None) -> bool:
@@ -143,8 +164,8 @@ class NoteService:
         return cls.validate_password(note, password)
 
     @classmethod
-    def get_note_by_token(cls, token):
-        """Retrieves an active note by its share token, deleting it if expired."""
+    def get_note_by_token(cls, token, expected_kind: str | None = None):
+        """Retrieves an active note or board by its share token, deleting it if expired."""
         note = Note.query.filter_by(share_token=token).first()
         if not note:
             return None
@@ -152,7 +173,61 @@ class NoteService:
             db.session.delete(note)
             db.session.commit()
             return None
+        if expected_kind == 'board' and note.title != cls.BOARD_TITLE_MARKER:
+            return None
+        if expected_kind == 'note' and note.title == cls.BOARD_TITLE_MARKER:
+            return None
         return note
+
+    @classmethod
+    def get_board_by_token(cls, token):
+        return cls.get_note_by_token(token, expected_kind='board')
+
+    @classmethod
+    def apply_board_op(cls, token: str, op_data: dict):
+        """Applies an incremental whiteboard operation and persists elements to DB."""
+        board = cls.get_board_by_token(token)
+        if not board:
+            return None
+
+        op = op_data.get('op')
+        current_elements = []
+        if isinstance(board.content, dict):
+            current_elements = list(board.content.get('elements') or [])
+
+        if op == 'upsert':
+            element = op_data.get('element')
+            if not isinstance(element, dict) or not element.get('id'):
+                return board
+            el_id = element['id']
+            replaced = False
+            for idx, existing in enumerate(current_elements):
+                if isinstance(existing, dict) and existing.get('id') == el_id:
+                    current_elements[idx] = element
+                    replaced = True
+                    break
+            if not replaced:
+                current_elements.append(element)
+            if len(current_elements) > 1500:
+                current_elements = current_elements[-1500:]
+        elif op == 'delete':
+            ids = set(op_data.get('ids') or [])
+            if ids:
+                current_elements = [
+                    el for el in current_elements
+                    if not (isinstance(el, dict) and el.get('id') in ids)
+                ]
+        elif op == 'replace_all':
+            incoming = op_data.get('elements')
+            if isinstance(incoming, list):
+                current_elements = list(incoming)[:1500]
+        else:
+            return board
+
+        return cls.update_note_content(
+            token,
+            {'kind': 'whiteboard', 'elements': current_elements},
+        )
 
     @classmethod
     def mark_active(cls, token):

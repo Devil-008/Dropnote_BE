@@ -184,7 +184,9 @@ class AdminService:
         NoteService.purge_expired_notes()
         now = datetime.utcnow()
         shares = FileShare.query.all()
-        notes = Note.query.all()
+        notes = Note.query.filter(
+            db.or_(Note.title.is_(None), Note.title != NoteService.BOARD_TITLE_MARKER)
+        ).all()
         downloads = DownloadLog.query.all()
 
         active_shares = [s for s in shares if s.is_active and (not s.expires_at or s.expires_at >= now)]
@@ -328,7 +330,9 @@ class AdminService:
     @staticmethod
     def list_notes(search: str = ''):
         NoteService.purge_expired_notes()
-        query = Note.query.order_by(Note.updated_at.desc())
+        query = Note.query.filter(
+            db.or_(Note.title.is_(None), Note.title != NoteService.BOARD_TITLE_MARKER)
+        ).order_by(Note.updated_at.desc())
         if search:
             like = f"%{search.strip()}%"
             query = query.filter(Note.share_token.ilike(like))

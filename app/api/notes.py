@@ -27,7 +27,7 @@ def create_note():
 @notes_bp.route('/<token>', methods=['GET'])
 def get_note(token):
     """Retrieves the content of a specific note (enforcing passcode if locked)."""
-    note = NoteService.get_note_by_token(token)
+    note = NoteService.get_note_by_token(token, expected_kind='note')
     if not note:
         return jsonify({"error": "Note not found or expired"}), 404
 
@@ -54,7 +54,7 @@ def get_note(token):
 @notes_bp.route('/<token>/unlock', methods=['POST'])
 def unlock_note(token):
     """Verifies a note passcode and returns a short-lived unlock token + note content."""
-    note = NoteService.get_note_by_token(token)
+    note = NoteService.get_note_by_token(token, expected_kind='note')
     if not note:
         return jsonify({"error": "Note not found or expired"}), 404
 
@@ -77,7 +77,7 @@ def unlock_note(token):
 @notes_bp.route('/<token>', methods=['DELETE'])
 def delete_note(token):
     """Deletes a specific note (requires passcode/access token if locked)."""
-    note = NoteService.get_note_by_token(token)
+    note = NoteService.get_note_by_token(token, expected_kind='note')
     if not note:
         return jsonify({"error": "Note not found"}), 404
 

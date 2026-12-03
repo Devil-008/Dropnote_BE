@@ -11,6 +11,10 @@ socket_sessions = {}
 # Mapping room -> dictionary of {user_id: {user_id, color}}
 room_users = {}
 
+# Collaborative Whiteboard rooms
+board_sessions = {}
+board_users = {}
+
 # Screen Share rooms: room_token -> {presenter_sid, viewers: set, allow_viewer_draw: bool, annotations: list, messages: list, started_at: str}
 screen_rooms = {}
 # Mapping socket_id -> {room, role: 'presenter' | 'viewer'}
@@ -184,6 +188,9 @@ def on_disconnect():
 
     if sid in screen_sids:
         _handle_screen_leave(sid)
+
+    if sid in board_sessions:
+        _handle_board_leave(sid)
 
 @socketio.on('delete_note_broadcast')
 def on_delete_broadcast(data):
@@ -425,3 +432,155 @@ def on_leave_share(data):
     token = str(data.get('token') or '').strip()
     if token:
         leave_room(f"share:{token}")
+
+
+# =========================================================
+# Instant Collaborative Whiteboard (/board)
+# =========================================================
+
+def _board_room_name(token: str) -> str:
+    return f"board:{token}"
+
+
+def _handle_board_leave(sid: str):
+    session_info = board_sessions.pop(sid, None)
+    if not session_info:
+        return
+    token = session_info['room']
+    user_id = session_info['user_id']
+    room_name = _board_room_name(token)
+    leave_room(room_name)
+
+    if token in board_users and user_id in board_users[token]:
+        still_present = any(
+            info['room'] == token and info['user_id'] == user_id
+            for info in board_sessions.values()
+        )
+        if not still_present:
+            del board_users[token][user_id]
+            if not board_users[token]:
+                del board_users[token]
+                NoteService.schedule_expiry_on_empty(token)
+
+    users = list(board_users[token].values()) if token in board_users else []
+    emit('board_presence', {'users': users}, room=room_name)
+
+
+@socketio.on('join_board')
+def on_join_board(data):
+    board_token = str(data.get('token') or '').strip()
+    user_id = str(data.get('user_id') or '').strip()
+    if not board_token or not user_id:
+        return
+
+    sid = request.sid
+    board = NoteService.get_board_by_token(board_token)
+    if not board:
+        emit('board_deleted_broadcast', {'reason': 'expired'})
+        return
+
+    if not NoteService.verify_note_access(
+        board,
+        access_token=data.get('access_token'),
+        password=data.get('password'),
+    ):
+        emit('board_error', {'error': 'Passcode required', 'locked': True})
+        return
+
+    board = NoteService.mark_active(board_token) or board
+    room_name = _board_room_name(board_token)
+    join_room(room_name)
+
+    color = data.get('color') or random.choice(LIGHT_COLORS)
+    initials = data.get('initials') or '??'
+
+    board_sessions[sid] = {
+        'room': board_token,
+        'user_id': user_id,
+        'color': color,
+        'initials': initials,
+        'authorized': True,
+    }
+    board_users.setdefault(board_token, {})[user_id] = {
+        'user_id': user_id,
+        'color': color,
+        'initials': initials,
+    }
+
+    elements = []
+    if isinstance(board.content, dict):
+        raw_els = board.content.get('elements')
+        if isinstance(raw_els, list):
+            elements = raw_els
+
+    users = list(board_users[board_token].values())
+    emit('board_state', {'elements': elements, 'users': users})
+    emit('board_presence', {'users': users}, room=room_name)
+
+
+@socketio.on('leave_board')
+def on_leave_board(data):
+    board_token = str(data.get('token') or '').strip()
+    if not board_token:
+        return
+    if request.sid in board_sessions:
+        _handle_board_leave(request.sid)
+
+
+@socketio.on('board_op')
+def on_board_op(data):
+    board_token = str(data.get('token') or '').strip()
+    op = data.get('op')
+    if not board_token or not op:
+        return
+
+    session_info = board_sessions.get(request.sid)
+    if not (session_info and session_info.get('room') == board_token and session_info.get('authorized')):
+        board = NoteService.get_board_by_token(board_token)
+        if not board:
+            emit('board_deleted_broadcast', {'reason': 'expired'})
+            return
+        if not NoteService.verify_note_access(
+            board,
+            access_token=data.get('access_token'),
+            password=data.get('password'),
+        ):
+            emit('board_error', {'error': 'Passcode required', 'locked': True})
+            return
+
+    updated_board = NoteService.apply_board_op(board_token, data)
+    if not updated_board:
+        emit('board_deleted_broadcast', {'reason': 'expired'}, room=_board_room_name(board_token))
+        return
+
+    emit('board_op_broadcast', {
+        'op': op,
+        'element': data.get('element'),
+        'ids': data.get('ids'),
+        'elements': data.get('elements'),
+        'sender_sid': request.sid,
+    }, room=_board_room_name(board_token), include_self=False)
+
+
+@socketio.on('board_cursor')
+def on_board_cursor(data):
+    board_token = str(data.get('token') or '').strip()
+    if not board_token:
+        return
+    session_info = board_sessions.get(request.sid)
+    if not session_info or session_info.get('room') != board_token:
+        return
+    emit('board_cursor', {
+        'user_id': session_info['user_id'],
+        'initials': session_info['initials'],
+        'color': session_info['color'],
+        'x': data.get('x'),
+        'y': data.get('y'),
+    }, room=_board_room_name(board_token), include_self=False)
+
+
+@socketio.on('board_delete_broadcast')
+def on_board_delete_broadcast(data):
+    board_token = str(data.get('token') or '').strip()
+    if board_token:
+        emit('board_deleted_broadcast', {'reason': 'deleted'}, room=_board_room_name(board_token), include_self=False)

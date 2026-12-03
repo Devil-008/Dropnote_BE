@@ -47,11 +47,13 @@ def create_app():
     # Register Blueprints
     from .api.files import files_bp
     from .api.notes import notes_bp
+    from .api.boards import boards_bp
     from .api.health import health_bp
     from .api.admin import admin_bp
     
     app.register_blueprint(files_bp, url_prefix='/api/files')
     app.register_blueprint(notes_bp, url_prefix='/api/notes')
+    app.register_blueprint(boards_bp, url_prefix='/api/boards')
     app.register_blueprint(health_bp, url_prefix='/api/health')
     app.register_blueprint(admin_bp, url_prefix='/api/admin')
 
