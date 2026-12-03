@@ -2,8 +2,10 @@ import base64
 import hashlib
 import hmac
 import time
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
+from .. import db
 from ..core.config import Config
+from ..models import AuditLog
 
 health_bp = Blueprint('health', __name__)
 
@@ -11,6 +13,36 @@ health_bp = Blueprint('health', __name__)
 @health_bp.route('/', methods=['GET'])
 def health_check():
     return jsonify({"status": "healthy", "service": "dropnote-api"}), 200
+
+
+@health_bp.route('/visit', methods=['POST'])
+def track_visit():
+    """Logs an anonymous site visit for Admin Panel visitor metrics."""
+    data = request.get_json(silent=True) or {}
+    path = str(data.get('path') or '/')[:120]
+    if path.startswith('/admin'):
+        return jsonify({"tracked": False}), 200
+
+    visitor_id = str(data.get('visitor_id') or '').strip()[:64] or None
+    forwarded = request.headers.get('X-Forwarded-For', '')
+    ip_addr = (forwarded.split(',')[0].strip() if forwarded else request.remote_addr) or ''
+
+    try:
+        db.session.add(
+            AuditLog(
+                action='SITE_VISIT',
+                resource_type='visitor',
+                resource_id=visitor_id,
+                details={'path': path},
+                ip_address=ip_addr[:45],
+            )
+        )
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({"tracked": False}), 200
+
+    return jsonify({"tracked": True}), 200
 
 
 @health_bp.route('/ice', methods=['GET'])

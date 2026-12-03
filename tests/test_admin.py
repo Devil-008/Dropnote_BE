@@ -113,6 +113,16 @@ class AdminApiTestCase(unittest.TestCase):
             db.session.add_all([s1, s2, n1])
             db.session.commit()
 
+        # Track anonymous site visits (including ignored /admin route)
+        v1 = self.client.post('/api/health/visit', json={'visitor_id': 'v1', 'path': '/'})
+        v2 = self.client.post('/api/health/visit', json={'visitor_id': 'v1', 'path': '/note'})
+        v3 = self.client.post('/api/health/visit', json={'visitor_id': 'v2', 'path': '/screen'})
+        v_admin = self.client.post('/api/health/visit', json={'visitor_id': 'v3', 'path': '/admin'})
+        self.assertEqual(v1.status_code, 200)
+        self.assertEqual(v2.status_code, 200)
+        self.assertEqual(v3.status_code, 200)
+        self.assertEqual(v_admin.status_code, 200)
+
         # Dashboard
         dash = self.client.get('/api/admin/dashboard', headers=headers)
         self.assertEqual(dash.status_code, 200)
@@ -120,6 +130,9 @@ class AdminApiTestCase(unittest.TestCase):
         self.assertEqual(data['traffic']['active_shares'], 1)
         self.assertEqual(data['traffic']['expired_shares'], 1)
         self.assertEqual(data['traffic']['total_notes'], 1)
+        self.assertEqual(data['traffic']['total_visits'], 3)
+        self.assertEqual(data['traffic']['unique_visitors'], 2)
+        self.assertEqual(data['traffic']['visits_24h'], 3)
         self.assertGreater(data['storage']['total_disk_bytes'], 0)
 
         # Clean expired
@@ -141,10 +154,13 @@ class AdminApiTestCase(unittest.TestCase):
         self.assertEqual(clean_all.status_code, 200)
         self.assertEqual(clean_all.get_json()['items_processed'], 1)
 
-        # Verify logs
+        # Verify logs (ensure SITE_VISIT entries stay out of admin audit log feed)
         logs = self.client.get('/api/admin/logs', headers=headers)
         self.assertEqual(logs.status_code, 200)
-        self.assertGreaterEqual(len(logs.get_json()['cleanup_jobs']), 3)
+        logs_data = logs.get_json()
+        self.assertGreaterEqual(len(logs_data['cleanup_jobs']), 3)
+        audit_actions = [a.get('action') for a in logs_data.get('audits', [])]
+        self.assertNotIn('SITE_VISIT', audit_actions)
 
 
 if __name__ == '__main__':

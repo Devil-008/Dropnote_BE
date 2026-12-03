@@ -4,7 +4,7 @@ import shutil
 from datetime import datetime, timedelta
 from flask import current_app
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
-from sqlalchemy import text
+from sqlalchemy import func, text
 from .. import db, socketio
 from ..core.config import Config
 from ..models import File, FileShare, Note, DownloadLog, CleanupJob, AuditLog
@@ -189,6 +189,18 @@ class AdminService:
         total_uploaded_bytes = sum((s.file.size_bytes or 0) for s in shares if s.file)
         total_downloaded_bytes = sum(((s.file.size_bytes or 0) * (s.download_count or 0)) for s in shares if s.file)
 
+        total_visits = AuditLog.query.filter_by(action='SITE_VISIT').count()
+        unique_visitors = (
+            db.session.query(func.count(func.distinct(AuditLog.resource_id)))
+            .filter(AuditLog.action == 'SITE_VISIT', AuditLog.resource_id.isnot(None))
+            .scalar()
+            or 0
+        )
+        visits_24h = AuditLog.query.filter(
+            AuditLog.action == 'SITE_VISIT',
+            AuditLog.created_at >= now - timedelta(hours=24),
+        ).count()
+
         # Build 24-hour traffic buckets (hourly)
         hourly_buckets = []
         base_hour = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
@@ -218,6 +230,9 @@ class AdminService:
                 'expired_shares': len(expired_shares),
                 'total_downloads': len(downloads),
                 'total_notes': len(notes),
+                'total_visits': total_visits,
+                'unique_visitors': unique_visitors,
+                'visits_24h': visits_24h,
                 'total_uploaded_bytes': total_uploaded_bytes,
                 'total_downloaded_bytes': total_downloaded_bytes,
                 'hourly_series': hourly_buckets,
@@ -477,7 +492,10 @@ class AdminService:
             CleanupJob.query.order_by(CleanupJob.started_at.desc()).limit(25).all()
         )
         audits = (
-            AuditLog.query.order_by(AuditLog.created_at.desc()).limit(40).all()
+            AuditLog.query.filter(AuditLog.action != 'SITE_VISIT')
+            .order_by(AuditLog.created_at.desc())
+            .limit(40)
+            .all()
         )
 
         return {
