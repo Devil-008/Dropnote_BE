@@ -27,10 +27,13 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     # Redis & Celery Configuration
-    # নোট: আপনার .env ফাইলে ডকার কন্টেইনারের ক্ষেত্রে REDIS_HOST এর ভ্যালু 'redis' দিন, অন্যথায় '127.0.0.1' দিন।
+    # নোট: আপনার .env ফাইলে ডকার কন্টেইনারের ক্ষেত্রে REDIS_HOST এর ভ্যালু 'redis' অথবা 'host.docker.internal' দিন, অন্যথায় '127.0.0.1' দিন।
     REDIS_HOST = os.environ.get('REDIS_HOST', '127.0.0.1')
     REDIS_PORT = os.environ.get('REDIS_PORT', '6379')
-    REDIS_URL = f"redis://{REDIS_HOST}:{REDIS_PORT}/0"
+    REDIS_PASSWORD = os.environ.get('REDIS_PASSWORD', '')
+    SAFE_REDIS_PASSWORD = quote_plus(REDIS_PASSWORD) if REDIS_PASSWORD else ''
+    _REDIS_AUTH = f":{SAFE_REDIS_PASSWORD}@" if SAFE_REDIS_PASSWORD else ''
+    REDIS_URL = os.environ.get('REDIS_URL') or f"redis://{_REDIS_AUTH}{REDIS_HOST}:{REDIS_PORT}/0"
     
     CELERY_BROKER_URL = REDIS_URL
     CELERY_RESULT_BACKEND = REDIS_URL
