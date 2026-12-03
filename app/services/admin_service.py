@@ -9,7 +9,7 @@ from .. import db, socketio
 from ..core.config import Config
 from ..models import File, FileShare, Note, DownloadLog, CleanupJob, AuditLog
 from ..services.note_service import NoteService
-from ..websockets.events import room_users, socket_sessions
+from ..websockets.events import room_users, socket_sessions, screen_rooms, screen_sids
 
 
 class AdminService:
@@ -168,11 +168,15 @@ class AdminService:
         except Exception:
             redis_ok = False
 
+        active_screens = AdminService.list_screen_rooms()
+
         return {
             'database': 'online' if db_ok else 'offline',
             'redis': 'online' if redis_ok else 'offline',
             'active_socket_connections': len(socket_sessions),
             'active_note_rooms': len(room_users),
+            'active_screen_rooms': len(active_screens),
+            'active_screen_participants': sum(s['participant_count'] for s in active_screens),
         }
 
     @staticmethod
@@ -223,6 +227,11 @@ class AdminService:
                 'notes': note_count,
             })
 
+        screen_list = AdminService.list_screen_rooms()
+        active_screen_rooms = len(screen_list)
+        active_screen_viewers = sum(s['viewer_count'] for s in screen_list)
+        active_screen_participants = sum(s['participant_count'] for s in screen_list)
+
         return {
             'traffic': {
                 'total_shares': len(shares),
@@ -230,6 +239,9 @@ class AdminService:
                 'expired_shares': len(expired_shares),
                 'total_downloads': len(downloads),
                 'total_notes': len(notes),
+                'active_screen_rooms': active_screen_rooms,
+                'active_screen_viewers': active_screen_viewers,
+                'active_screen_participants': active_screen_participants,
                 'total_visits': total_visits,
                 'unique_visitors': unique_visitors,
                 'visits_24h': visits_24h,
@@ -362,6 +374,62 @@ class AdminService:
         )
         db.session.commit()
         return True, f'Deleted note {token}'
+
+    @staticmethod
+    def list_screen_rooms(search: str = ''):
+        needle = search.strip().lower()
+        result = []
+        for token, room in list(screen_rooms.items()):
+            if not room.get('presenter_sid'):
+                continue
+            if needle and needle not in token.lower():
+                continue
+            viewers_count = len(room.get('viewers', set()))
+            result.append({
+                'token': token,
+                'has_presenter': True,
+                'viewer_count': viewers_count,
+                'participant_count': 1 + viewers_count,
+                'allow_viewer_draw': bool(room.get('allow_viewer_draw', False)),
+                'annotation_count': len(room.get('annotations', [])),
+                'chat_count': len(room.get('messages', [])),
+                'started_at': room.get('started_at'),
+            })
+        result.sort(key=lambda item: item.get('started_at') or '', reverse=True)
+        return result
+
+    @staticmethod
+    def force_stop_screen_room(token: str, ip_address: str | None = None):
+        room = screen_rooms.get(token)
+        if not room:
+            return False, 'Screen share room not found'
+
+        try:
+            socketio.emit(
+                'screen_ended',
+                {'reason': 'Screen share ended by administrator'},
+                room=f"screen:{token}",
+            )
+        except Exception:
+            pass
+
+        presenter_sid = room.get('presenter_sid')
+        if presenter_sid:
+            screen_sids.pop(presenter_sid, None)
+        for v_sid in list(room.get('viewers', set())):
+            screen_sids.pop(v_sid, None)
+        screen_rooms.pop(token, None)
+
+        db.session.add(
+            AuditLog(
+                action='ADMIN_STOP_SCREEN',
+                resource_type='screen_share',
+                resource_id=token,
+                ip_address=ip_address,
+            )
+        )
+        db.session.commit()
+        return True, f'Stopped screen share {token}'
 
     @staticmethod
     def clean_storage(mode: str, ip_address: str | None = None):

@@ -162,6 +162,55 @@ class AdminApiTestCase(unittest.TestCase):
         audit_actions = [a.get('action') for a in logs_data.get('audits', [])]
         self.assertNotIn('SITE_VISIT', audit_actions)
 
+    def test_active_screen_shares_telemetry_and_stop(self):
+        from app import socketio
+        from app.websockets.events import screen_rooms, screen_sids
+
+        screen_rooms.clear()
+        screen_sids.clear()
+
+        token = self._login()
+        headers = {'Authorization': f'Bearer {token}'}
+
+        presenter = socketio.test_client(self.app)
+        viewer1 = socketio.test_client(self.app)
+        viewer2 = socketio.test_client(self.app)
+
+        try:
+            presenter.emit('screen_join', {'token': '778899', 'role': 'presenter'})
+            viewer1.emit('screen_join', {'token': '778899', 'role': 'viewer'})
+            viewer2.emit('screen_join', {'token': '778899', 'role': 'viewer'})
+
+            dash = self.client.get('/api/admin/dashboard', headers=headers)
+            self.assertEqual(dash.status_code, 200)
+            dash_data = dash.get_json()
+            self.assertEqual(dash_data['traffic']['active_screen_rooms'], 1)
+            self.assertEqual(dash_data['traffic']['active_screen_viewers'], 2)
+            self.assertEqual(dash_data['traffic']['active_screen_participants'], 3)
+            self.assertEqual(dash_data['health']['active_screen_rooms'], 1)
+            self.assertEqual(dash_data['health']['active_screen_participants'], 3)
+
+            screens_res = self.client.get('/api/admin/screens', headers=headers)
+            self.assertEqual(screens_res.status_code, 200)
+            screens = screens_res.get_json()['screens']
+            self.assertEqual(len(screens), 1)
+            self.assertEqual(screens[0]['token'], '778899')
+            self.assertEqual(screens[0]['viewer_count'], 2)
+            self.assertEqual(screens[0]['participant_count'], 3)
+            self.assertTrue(screens[0]['started_at'])
+
+            stop_res = self.client.delete('/api/admin/screens/778899', headers=headers)
+            self.assertEqual(stop_res.status_code, 200)
+
+            screens_after = self.client.get('/api/admin/screens', headers=headers).get_json()['screens']
+            self.assertEqual(screens_after, [])
+        finally:
+            for client in (viewer2, viewer1, presenter):
+                if client.is_connected():
+                    client.disconnect()
+            screen_rooms.clear()
+            screen_sids.clear()
+
 
 if __name__ == '__main__':
     unittest.main()

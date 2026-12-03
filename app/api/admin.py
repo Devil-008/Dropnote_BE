@@ -75,6 +75,22 @@ def delete_note(token):
     return jsonify({'message': msg}), 200
 
 
+@admin_bp.route('/screens', methods=['GET'])
+@admin_required
+def list_screens():
+    search = request.args.get('search', '')
+    return jsonify({'screens': AdminService.list_screen_rooms(search)}), 200
+
+
+@admin_bp.route('/screens/<token>', methods=['DELETE'])
+@admin_required
+def stop_screen(token):
+    ok, msg = AdminService.force_stop_screen_room(token, ip_address=request.remote_addr)
+    if not ok:
+        return jsonify({'error': msg}), 404
+    return jsonify({'message': msg}), 200
+
+
 @admin_bp.route('/storage/clean', methods=['POST'])
 @admin_required
 def clean_storage():

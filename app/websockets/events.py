@@ -11,7 +11,7 @@ socket_sessions = {}
 # Mapping room -> dictionary of {user_id: {user_id, color}}
 room_users = {}
 
-# Screen Share rooms: room_token -> {presenter_sid, viewers: set, allow_viewer_draw: bool, annotations: list}
+# Screen Share rooms: room_token -> {presenter_sid, viewers: set, allow_viewer_draw: bool, annotations: list, messages: list, started_at: str}
 screen_rooms = {}
 # Mapping socket_id -> {room, role: 'presenter' | 'viewer'}
 screen_sids = {}
@@ -251,6 +251,11 @@ def on_screen_join(data):
             'allow_viewer_draw': existing['allow_viewer_draw'] if existing else False,
             'annotations': existing['annotations'] if existing else [],
             'messages': existing['messages'] if existing else [],
+            'started_at': (
+                existing.get('started_at')
+                if existing and existing.get('started_at')
+                else datetime.utcnow().isoformat() + 'Z'
+            ),
         }
         screen_sids[sid] = {'room': token, 'role': 'presenter'}
         join_room(room_name)
