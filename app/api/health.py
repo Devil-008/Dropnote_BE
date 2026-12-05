@@ -85,4 +85,8 @@ def get_ice_servers():
             })
             turn_enabled = True
 
-    return jsonify({"iceServers": ice_servers, "turnEnabled": turn_enabled}), 200
+    return jsonify({
+        "iceServers": ice_servers,
+        "turnEnabled": turn_enabled,
+        "maxParticipants": Config.MAX_SCREEN_PARTICIPANTS,
+    }), 200

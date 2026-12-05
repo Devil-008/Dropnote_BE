@@ -1,10 +1,13 @@
 from flask import Blueprint, request, jsonify, send_from_directory, send_file, current_app
+from ..core.config import Config
 from ..services.file_service import FileService
+from ..services.r2_service import R2Service
 from ..models import DownloadLog
 from .. import db, socketio
 from datetime import datetime
 import io
 import os
+import uuid
 
 files_bp = Blueprint('files', __name__)
 
@@ -111,12 +114,14 @@ def get_share_info(token):
         return jsonify({"error": "Share not found"}), 404
 
     manifest = FileService.get_bundle_manifest(share)
+    is_r2 = R2Service.is_r2_storage(share.file.storage_path)
     return jsonify({
         "name": share.file.original_name,
         "size": share.file.size_bytes,
         "expires_at": share.expires_at.isoformat(),
         "requires_password": share.password_hash is not None,
         "is_e2ee": FileService.is_e2ee_share(share),
+        "storage_provider": "r2" if is_r2 else "local",
         "download_count": share.download_count,
         "is_bundle": manifest is not None,
         "file_count": len(manifest) if manifest else 1,
@@ -182,7 +187,29 @@ def download_file(token):
         )
 
     _notify_sender(share.file.original_name, False)
-    
+
+    if R2Service.is_r2_storage(share.file.storage_path):
+        obj_key = R2Service.extract_object_key(share.file.storage_path)
+        presigned_url = R2Service.generate_download_url(
+            obj_key,
+            share.file.original_name,
+            expires_in=300,
+        )
+        try:
+            from ..tasks.cleanup import delete_share_task
+            # Allow recipient up to 5 minutes to stream large (>1 GB) file directly from R2 before deleting
+            delete_share_task.apply_async((share.id,), countdown=300)
+        except Exception as e:
+            print(f"Warning: Could not schedule R2 delete_share_task: {e}")
+
+        return jsonify({
+            "direct_r2": True,
+            "download_url": presigned_url,
+            "file_name": share.file.original_name,
+            "size": share.file.size_bytes,
+            "is_e2ee": FileService.is_e2ee_share(share),
+        }), 200
+
     directory = os.path.join(current_app.config['UPLOAD_FOLDER'], share.file.storage_path)
     response = send_from_directory(
         directory, 
@@ -206,3 +233,131 @@ def download_file(token):
 def get_qrcode(filename):
     qr_dir = os.path.join(current_app.config['UPLOAD_FOLDER'], 'qrcodes')
     return send_from_directory(qr_dir, filename)
+
+
+# =========================================================
+# Cloudflare R2 Direct >1 GB Multipart Endpoints ($0 Guarded)
+# =========================================================
+
+@files_bp.route('/r2/config', methods=['GET'])
+def r2_config():
+    return jsonify(R2Service.get_usage_telemetry()), 200
+
+
+@files_bp.route('/r2/init', methods=['POST'])
+def r2_init_upload():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
+    size = data.get('size')
+    mime = str(data.get('mime') or 'application/octet-stream').strip()
+
+    try:
+        size_bytes = int(size)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid file size"}), 400
+
+    if not name:
+        return jsonify({"error": "Missing file name"}), 400
+
+    ok, reason = R2Service.can_accept_upload(size_bytes)
+    if not ok:
+        status_code = 400 if size_bytes > Config.R2_MAX_FILE_BYTES else 503
+        return jsonify({"error": reason}), status_code
+
+    now = datetime.utcnow()
+    safe_name = os.path.basename(name).replace(' ', '_')[:120] or 'file.bin'
+    object_key = f"{now.strftime('%Y/%m/%d')}/{uuid.uuid4()}/{safe_name}"
+
+    try:
+        upload_id = R2Service.create_multipart_upload(object_key, mime)
+    except Exception as exc:
+        return jsonify({"error": f"Failed to initialize cloud upload: {str(exc)}"}), 502
+
+    return jsonify({
+        "object_key": object_key,
+        "upload_id": upload_id,
+        "chunk_bytes": max(5 * 1024 * 1024, Config.R2_MULTIPART_CHUNK_BYTES),
+    }), 201
+
+
+@files_bp.route('/r2/sign-parts', methods=['POST'])
+def r2_sign_parts():
+    data = request.get_json(silent=True) or {}
+    object_key = str(data.get('object_key') or '').strip()
+    upload_id = str(data.get('upload_id') or '').strip()
+    part_numbers = data.get('part_numbers') or []
+
+    if not object_key or not upload_id or not isinstance(part_numbers, list) or len(part_numbers) == 0:
+        return jsonify({"error": "Missing object_key, upload_id, or part_numbers"}), 400
+
+    if len(part_numbers) > 100:
+        return jsonify({"error": "Sign at most 100 parts per batch"}), 400
+
+    monthly_ops = R2Service.get_monthly_class_a_ops()
+    if monthly_ops + len(part_numbers) > Config.R2_MAX_MONTHLY_CLASS_A_OPS:
+        return jsonify({"error": "Monthly R2 free-tier request cap reached ($0 protection)."}), 503
+
+    try:
+        signed = R2Service.sign_upload_parts(object_key, upload_id, part_numbers)
+        return jsonify({"parts": signed}), 200
+    except Exception as exc:
+        return jsonify({"error": f"Failed to sign upload parts: {str(exc)}"}), 502
+
+
+@files_bp.route('/r2/complete', methods=['POST'])
+def r2_complete_upload():
+    data = request.get_json(silent=True) or {}
+    object_key = str(data.get('object_key') or '').strip()
+    upload_id = str(data.get('upload_id') or '').strip()
+    parts = data.get('parts') or []
+    name = str(data.get('name') or '').strip()
+    mime = str(data.get('mime') or 'application/octet-stream').strip()
+    password = data.get('password')
+    expires_in = int(data.get('expires_in') or 10)
+    max_downloads = data.get('max_downloads')
+    is_e2ee = bool(data.get('is_e2ee', False))
+
+    try:
+        size_bytes = int(data.get('size') or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+
+    if not object_key or not upload_id or not name or size_bytes <= 0 or not isinstance(parts, list) or len(parts) == 0:
+        return jsonify({"error": "Missing completion fields"}), 400
+
+    try:
+        R2Service.complete_multipart_upload(object_key, upload_id, parts)
+        file_record = FileService.create_r2_file_record(
+            original_name=name,
+            size_bytes=size_bytes,
+            mime_type=mime,
+            object_key=object_key,
+            is_e2ee=is_e2ee,
+        )
+        share = FileService.create_share(
+            file_record.id,
+            expires_in_minutes=expires_in,
+            password=password,
+            max_downloads=max_downloads,
+            is_e2ee=False,  # E2EE encoded via 'r2e:' prefix in storage_path without creating local dir
+        )
+        return jsonify({
+            "share_token": share.share_token,
+            "share_url": f"/s/{share.share_token}",
+            "expires_at": share.expires_at.isoformat(),
+            "is_e2ee": is_e2ee,
+            "storage_provider": "r2",
+        }), 200
+    except Exception as exc:
+        R2Service.abort_multipart_upload(object_key, upload_id)
+        return jsonify({"error": f"Failed to finalize cloud upload: {str(exc)}"}), 502
+
+
+@files_bp.route('/r2/abort', methods=['POST'])
+def r2_abort_upload():
+    data = request.get_json(silent=True) or {}
+    object_key = str(data.get('object_key') or '').strip()
+    upload_id = str(data.get('upload_id') or '').strip()
+    if object_key and upload_id:
+        R2Service.abort_multipart_upload(object_key, upload_id)
+    return jsonify({"aborted": True}), 200

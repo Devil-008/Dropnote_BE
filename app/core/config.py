@@ -53,6 +53,25 @@ class Config:
     TURN_CREDENTIAL = os.environ.get('TURN_CREDENTIAL', '')
     TURN_SHARED_SECRET = os.environ.get('TURN_SHARED_SECRET', '')
 
+    # Screen Share & Interactive Voice Room Capacity (Adaptive Bitrate P2P)
+    MAX_SCREEN_PARTICIPANTS = int(os.environ.get('MAX_SCREEN_PARTICIPANTS', '12'))
+
+    # Cloudflare R2 Object Storage (>1 GB Direct Multipart Transfers with Strict $0 Guardrails)
+    R2_ENABLED = os.environ.get('R2_ENABLED', 'false').lower() in ('1', 'true', 'yes')
+    R2_ACCOUNT_ID = os.environ.get('R2_ACCOUNT_ID', '').strip()
+    R2_ENDPOINT_URL = (
+        os.environ.get('R2_ENDPOINT_URL', '').strip()
+        or (f"https://{os.environ.get('R2_ACCOUNT_ID', '').strip()}.r2.cloudflarestorage.com" if os.environ.get('R2_ACCOUNT_ID', '').strip() else '')
+    )
+    R2_ACCESS_KEY_ID = os.environ.get('R2_ACCESS_KEY_ID', '').strip()
+    R2_SECRET_ACCESS_KEY = os.environ.get('R2_SECRET_ACCESS_KEY', '').strip()
+    R2_BUCKET_NAME = os.environ.get('R2_BUCKET_NAME', '').strip()
+    R2_REGION = os.environ.get('R2_REGION', 'auto').strip() or 'auto'
+    R2_MAX_FILE_BYTES = int(os.environ.get('R2_MAX_FILE_BYTES', str(5 * 1024 * 1024 * 1024)))
+    R2_MAX_ACTIVE_BYTES = int(os.environ.get('R2_MAX_ACTIVE_BYTES', str(7 * 1024 * 1024 * 1024)))
+    R2_MAX_MONTHLY_CLASS_A_OPS = int(os.environ.get('R2_MAX_MONTHLY_CLASS_A_OPS', '800000'))
+    R2_MULTIPART_CHUNK_BYTES = int(os.environ.get('R2_MULTIPART_CHUNK_BYTES', str(16 * 1024 * 1024)))
+
     # Admin Panel Credentials (not stored in .env)
     ADMIN_EMAIL = 'admin@rupak.co.in'
     ADMIN_PASSWORD = 'Rupak@123456'

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from flask import current_app
 from .. import db
 from ..models import File, FileShare, QRCode
+from .r2_service import R2Service
 
 class FileService:
     @staticmethod
@@ -157,6 +158,8 @@ class FileService:
     def is_e2ee_share(share) -> bool:
         if not share or not share.file:
             return False
+        if R2Service.is_r2_e2ee(share.file.storage_path):
+            return True
         flag_path = os.path.join(
             current_app.config['UPLOAD_FOLDER'],
             share.file.storage_path,
@@ -310,3 +313,42 @@ class FileService:
             return data, item['name'], item.get('mime', 'application/octet-stream')
         finally:
             zf.close()
+
+    @staticmethod
+    def create_r2_file_record(
+        original_name: str,
+        size_bytes: int,
+        mime_type: str | None,
+        object_key: str,
+        is_e2ee: bool = False,
+        checksum_sha256: str | None = None,
+    ):
+        new_file = File(
+            original_name=original_name,
+            storage_path=R2Service.make_storage_path(object_key, is_e2ee=is_e2ee),
+            size_bytes=size_bytes,
+            mime_type=mime_type,
+            checksum_sha256=checksum_sha256,
+        )
+        db.session.add(new_file)
+        db.session.commit()
+        return new_file
+
+    @staticmethod
+    def delete_physical_for_file(file_record, share_token: str | None = None):
+        if not file_record:
+            return
+        if R2Service.is_r2_storage(file_record.storage_path):
+            R2Service.delete_object(file_record.storage_path)
+        else:
+            base_path = os.path.join(current_app.config['UPLOAD_FOLDER'], file_record.storage_path)
+            if os.path.exists(base_path):
+                shutil.rmtree(base_path, ignore_errors=True)
+
+        if share_token:
+            qr_path = os.path.join(current_app.config['UPLOAD_FOLDER'], 'qrcodes', f"{share_token}.png")
+            if os.path.exists(qr_path):
+                try:
+                    os.remove(qr_path)
+                except OSError:
+                    pass

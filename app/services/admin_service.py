@@ -8,7 +8,9 @@ from sqlalchemy import func, text
 from .. import db, socketio
 from ..core.config import Config
 from ..models import File, FileShare, Note, DownloadLog, CleanupJob, AuditLog
+from ..services.file_service import FileService
 from ..services.note_service import NoteService
+from ..services.r2_service import R2Service
 from ..websockets.events import room_users, socket_sessions, screen_rooms, screen_sids
 
 
@@ -98,19 +100,26 @@ class AdminService:
 
         all_files = File.query.all()
         known_rel_paths = set()
+        local_tracked_bytes = 0
         for f in all_files:
-            known_rel_paths.add(os.path.normpath(f.storage_path))
             cat = AdminService.categorize_file(f.mime_type, f.original_name)
+            if R2Service.is_r2_storage(f.storage_path):
+                categories[cat]['bytes'] += int(f.size_bytes or 0)
+                categories[cat]['count'] += 1
+                continue
+            known_rel_paths.add(os.path.normpath(f.storage_path))
             fpath = os.path.join(upload_root, f.storage_path)
             size_on_disk, _ = AdminService._dir_size(fpath)
-            categories[cat]['bytes'] += size_on_disk if size_on_disk > 0 else (f.size_bytes or 0)
+            used_bytes = size_on_disk if size_on_disk > 0 else int(f.size_bytes or 0)
+            categories[cat]['bytes'] += used_bytes
             categories[cat]['count'] += 1
+            local_tracked_bytes += used_bytes
 
         total_disk_bytes, total_disk_files = AdminService._dir_size(upload_root)
         qr_bytes, qr_count = AdminService._dir_size(qr_dir)
 
         tracked_bytes = sum(c['bytes'] for c in categories.values())
-        orphaned_bytes = max(0, total_disk_bytes - tracked_bytes - qr_bytes)
+        orphaned_bytes = max(0, total_disk_bytes - local_tracked_bytes - qr_bytes)
 
         # Disk partition stats
         try:
@@ -144,6 +153,7 @@ class AdminService:
             'orphaned_bytes': orphaned_bytes,
             'orphan_items': orphan_items,
             'categories': categories,
+            'r2': R2Service.get_usage_telemetry(),
             'partition': {
                 'total': disk_total,
                 'used': disk_used,
@@ -299,20 +309,15 @@ class AdminService:
         upload_root = current_app.config['UPLOAD_FOLDER']
 
         if file_record:
-            base_path = os.path.join(upload_root, file_record.storage_path)
-            if os.path.exists(base_path):
-                shutil.rmtree(base_path, ignore_errors=True)
-
-        qr_path = os.path.join(upload_root, 'qrcodes', f"{share.share_token}.png")
-        if os.path.exists(qr_path):
-            try:
-                os.remove(qr_path)
-            except OSError:
-                pass
-
-        if file_record:
+            FileService.delete_physical_for_file(file_record, share.share_token)
             db.session.delete(file_record)
         else:
+            qr_path = os.path.join(upload_root, 'qrcodes', f"{share.share_token}.png")
+            if os.path.exists(qr_path):
+                try:
+                    os.remove(qr_path)
+                except OSError:
+                    pass
             db.session.delete(share)
 
         db.session.add(
@@ -456,15 +461,7 @@ class AdminService:
                 for share in expired_shares:
                     file_record = share.file
                     if file_record:
-                        base_path = os.path.join(upload_root, file_record.storage_path)
-                        if os.path.exists(base_path):
-                            shutil.rmtree(base_path, ignore_errors=True)
-                        qr_path = os.path.join(qr_dir, f"{share.share_token}.png")
-                        if os.path.exists(qr_path):
-                            try:
-                                os.remove(qr_path)
-                            except OSError:
-                                pass
+                        FileService.delete_physical_for_file(file_record, share.share_token)
                         db.session.delete(file_record)
                     else:
                         db.session.delete(share)
@@ -516,6 +513,8 @@ class AdminService:
                 files = File.query.all()
                 items_processed = len(files)
                 for f in files:
+                    if R2Service.is_r2_storage(f.storage_path):
+                        R2Service.delete_object(f.storage_path)
                     db.session.delete(f)
                 db.session.flush()
 

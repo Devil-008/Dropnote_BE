@@ -4,6 +4,7 @@ from datetime import datetime
 from flask import current_app
 from .. import celery, db
 from ..models import FileShare, File, CleanupJob
+from ..services.file_service import FileService
 from ..services.note_service import NoteService
 
 @celery.task
@@ -14,17 +15,7 @@ def delete_share_task(share_id):
     
     file_record = share.file
     if file_record:
-        # Physical path
-        base_path = os.path.join(current_app.config['UPLOAD_FOLDER'], file_record.storage_path)
-        if os.path.exists(base_path):
-            shutil.rmtree(base_path, ignore_errors=True)
-            
-        # Optional: delete the associated QR code file if we want to be thorough
-        # Since it's in qrcodes/, we'd need to delete f"{share.share_token}.png"
-        qr_path = os.path.join(current_app.config['UPLOAD_FOLDER'], 'qrcodes', f"{share.share_token}.png")
-        if os.path.exists(qr_path):
-            os.remove(qr_path)
-            
+        FileService.delete_physical_for_file(file_record, share.share_token)
         # Delete file record from DB (which will cascade delete the share, qr code, and logs)
         db.session.delete(file_record)
         db.session.commit()
@@ -46,14 +37,7 @@ def cleanup_expired_shares():
         # Call the task synchronously or just inline the logic to delete physically
         file_record = share.file
         if file_record:
-            base_path = os.path.join(current_app.config['UPLOAD_FOLDER'], file_record.storage_path)
-            if os.path.exists(base_path):
-                shutil.rmtree(base_path, ignore_errors=True)
-            
-            qr_path = os.path.join(current_app.config['UPLOAD_FOLDER'], 'qrcodes', f"{share.share_token}.png")
-            if os.path.exists(qr_path):
-                os.remove(qr_path)
-            
+            FileService.delete_physical_for_file(file_record, share.share_token)
             db.session.delete(file_record)
         count += 1
         

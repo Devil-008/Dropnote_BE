@@ -4,6 +4,7 @@ import uuid
 from flask import request
 from flask_socketio import emit, join_room, leave_room
 from .. import socketio
+from ..core.config import Config
 from ..services.note_service import NoteService
 
 # Mapping socket_id -> {room, user_id, color}
@@ -209,6 +210,14 @@ def _screen_room_name(token: str) -> str:
     return f"screen:{token}"
 
 
+def _serialize_voice_participants(room: dict) -> list[dict]:
+    voice_states = room.get('voice_states') or {}
+    presenter_sid = room.get('presenter_sid')
+    items = list(voice_states.values())
+    items.sort(key=lambda item: (0 if item.get('sid') == presenter_sid else 1, item.get('name') or ''))
+    return items
+
+
 def _handle_screen_leave(sid: str):
     info = screen_sids.pop(sid, None)
     if not info:
@@ -229,10 +238,15 @@ def _handle_screen_leave(sid: str):
         screen_rooms.pop(token, None)
     elif role == 'viewer':
         room['viewers'].discard(sid)
+        (room.get('voice_states') or {}).pop(sid, None)
         presenter_sid = room.get('presenter_sid')
         if presenter_sid:
             emit('screen_viewer_left', {'viewer_sid': sid}, room=presenter_sid)
         emit('screen_viewer_count', {'count': len(room['viewers'])}, room=room_name)
+        emit('screen_voice_participants', {
+            'participants': _serialize_voice_participants(room),
+            'max_participants': Config.MAX_SCREEN_PARTICIPANTS,
+        }, room=room_name)
 
 
 @socketio.on('screen_join')
@@ -244,20 +258,33 @@ def on_screen_join(data):
 
     sid = request.sid
     room_name = _screen_room_name(token)
+    display_name = str(data.get('name') or '').strip()[:32]
 
     if role == 'presenter':
         existing = screen_rooms.get(token)
+        voice_states = dict(existing.get('voice_states') or {}) if existing else {}
         if existing and existing.get('presenter_sid') != sid:
             # Clean up previous presenter session if re-claimed
             old_sid = existing.get('presenter_sid')
             if old_sid:
                 screen_sids.pop(old_sid, None)
+                voice_states.pop(old_sid, None)
+
+        voice_states[sid] = {
+            'sid': sid,
+            'role': 'presenter',
+            'name': display_name or 'Host (Presenter)',
+            'mic_enabled': False,
+            'muted': True,
+            'host_muted': False,
+        }
         screen_rooms[token] = {
             'presenter_sid': sid,
             'viewers': existing['viewers'] if existing else set(),
             'allow_viewer_draw': existing['allow_viewer_draw'] if existing else False,
             'annotations': existing['annotations'] if existing else [],
             'messages': existing['messages'] if existing else [],
+            'voice_states': voice_states,
             'started_at': (
                 existing.get('started_at')
                 if existing and existing.get('started_at')
@@ -267,12 +294,20 @@ def on_screen_join(data):
         screen_sids[sid] = {'room': token, 'role': 'presenter'}
         join_room(room_name)
         room = screen_rooms[token]
+        participants = _serialize_voice_participants(room)
         emit('screen_room_state', {
             'viewer_count': len(room['viewers']),
             'allow_viewer_draw': room['allow_viewer_draw'],
             'annotations': room['annotations'],
             'messages': room['messages'],
+            'max_participants': Config.MAX_SCREEN_PARTICIPANTS,
+            'self_sid': sid,
+            'participants': participants,
         })
+        emit('screen_voice_participants', {
+            'participants': participants,
+            'max_participants': Config.MAX_SCREEN_PARTICIPANTS,
+        }, room=room_name)
         # Ask presenter to connect any waiting viewers
         for v_sid in list(room['viewers']):
             emit('screen_viewer_joined', {'viewer_sid': v_sid})
@@ -284,17 +319,42 @@ def on_screen_join(data):
         emit('screen_error', {'error': 'Screen share room not found or presenter is offline.'})
         return
 
+    max_participants = max(2, int(Config.MAX_SCREEN_PARTICIPANTS))
+    current_total = 1 + len(room['viewers'])
+    if sid not in room['viewers'] and current_total >= max_participants:
+        emit('screen_error', {
+            'error': f'Room is full (maximum {max_participants} participants allowed).',
+            'room_full': True,
+        })
+        return
+
     room['viewers'].add(sid)
+    room.setdefault('voice_states', {})[sid] = {
+        'sid': sid,
+        'role': 'viewer',
+        'name': display_name or f"Viewer {sid[:4]}",
+        'mic_enabled': False,
+        'muted': True,
+        'host_muted': False,
+    }
     screen_sids[sid] = {'room': token, 'role': 'viewer'}
     join_room(room_name)
+    participants = _serialize_voice_participants(room)
 
     emit('screen_room_state', {
         'viewer_count': len(room['viewers']),
         'allow_viewer_draw': room['allow_viewer_draw'],
         'annotations': room['annotations'],
         'messages': room['messages'],
+        'max_participants': max_participants,
+        'self_sid': sid,
+        'participants': participants,
     })
     emit('screen_viewer_count', {'count': len(room['viewers'])}, room=room_name)
+    emit('screen_voice_participants', {
+        'participants': participants,
+        'max_participants': max_participants,
+    }, room=room_name)
     emit('screen_viewer_joined', {'viewer_sid': sid}, room=room['presenter_sid'])
 
 
@@ -414,6 +474,123 @@ def on_screen_chat(data):
 
     emit('screen_chat_message', msg, room=_screen_room_name(token))
     return {'ok': True, 'message': msg}
+
+
+@socketio.on('screen_voice_state')
+def on_screen_voice_state(data):
+    token = str(data.get('token') or '').strip()
+    if not token:
+        return
+    sid = request.sid
+    session = screen_sids.get(sid)
+    room = screen_rooms.get(token)
+    if not session or session.get('room') != token or not room:
+        return
+
+    voice_states = room.setdefault('voice_states', {})
+    entry = voice_states.get(sid)
+    if not entry:
+        role = session.get('role', 'viewer')
+        entry = {
+            'sid': sid,
+            'role': role,
+            'name': 'Host (Presenter)' if role == 'presenter' else f"Viewer {sid[:4]}",
+            'mic_enabled': False,
+            'muted': True,
+            'host_muted': False,
+        }
+        voice_states[sid] = entry
+
+    if data.get('name'):
+        entry['name'] = str(data.get('name')).strip()[:32] or entry['name']
+    if 'mic_enabled' in data:
+        entry['mic_enabled'] = bool(data.get('mic_enabled'))
+
+    requested_muted = bool(data.get('muted', True))
+    is_presenter = room.get('presenter_sid') == sid
+    # Viewers forced-muted by the presenter cannot unmute themselves until allowed
+    if entry.get('host_muted') and not is_presenter:
+        entry['muted'] = True
+    else:
+        entry['muted'] = requested_muted if entry['mic_enabled'] else True
+
+    emit('screen_voice_participants', {
+        'participants': _serialize_voice_participants(room),
+        'max_participants': Config.MAX_SCREEN_PARTICIPANTS,
+    }, room=_screen_room_name(token))
+
+
+@socketio.on('screen_voice_signal')
+def on_screen_voice_signal(data):
+    token = str(data.get('token') or '').strip()
+    target_sid = data.get('target_sid')
+    signal = data.get('signal')
+    if not token or not target_sid or not signal:
+        return
+
+    sid = request.sid
+    sender_session = screen_sids.get(sid)
+    target_session = screen_sids.get(target_sid)
+    if (
+        not sender_session
+        or not target_session
+        or sender_session.get('room') != token
+        or target_session.get('room') != token
+    ):
+        return
+
+    emit('screen_voice_signal', {
+        'from_sid': sid,
+        'token': token,
+        'signal': signal,
+    }, room=target_sid)
+
+
+@socketio.on('screen_voice_host_control')
+def on_screen_voice_host_control(data):
+    token = str(data.get('token') or '').strip()
+    action = data.get('action')
+    target_sid = data.get('target_sid')
+    room = screen_rooms.get(token)
+    if not room or room.get('presenter_sid') != request.sid:
+        return {'ok': False, 'error': 'Only the screen share host can moderate participants'}
+
+    if action not in ('mute', 'allow_unmute', 'mute_all'):
+        return {'ok': False, 'error': 'Invalid moderation action'}
+
+    voice_states = room.get('voice_states') or {}
+    if action == 'mute_all':
+        for v_sid, entry in voice_states.items():
+            if v_sid != request.sid:
+                entry['host_muted'] = True
+                entry['muted'] = True
+                emit('screen_voice_host_action', {
+                    'action': 'mute',
+                    'host_muted': True,
+                }, room=v_sid)
+    elif target_sid and target_sid in voice_states and target_sid != request.sid:
+        entry = voice_states[target_sid]
+        if action == 'mute':
+            entry['host_muted'] = True
+            entry['muted'] = True
+            emit('screen_voice_host_action', {
+                'action': 'mute',
+                'host_muted': True,
+            }, room=target_sid)
+        elif action == 'allow_unmute':
+            entry['host_muted'] = False
+            if entry.get('mic_enabled'):
+                entry['muted'] = False
+            emit('screen_voice_host_action', {
+                'action': 'allow_unmute',
+                'host_muted': False,
+            }, room=target_sid)
+
+    emit('screen_voice_participants', {
+        'participants': _serialize_voice_participants(room),
+        'max_participants': Config.MAX_SCREEN_PARTICIPANTS,
+    }, room=_screen_room_name(token))
+    return {'ok': True}
 
 
 # =========================================================
