@@ -85,6 +85,38 @@ class WhiteboardTestCase(unittest.TestCase):
             c2.get_received()
             c1.get_received()
 
+            # Follow-user viewport sync: c1 broadcasts viewport -> c2 receives & board_users stores it
+            c1.emit('board_viewport', {
+                'token': token,
+                'center_x': 420.5,
+                'center_y': -180.0,
+                'zoom': 1.4,
+            })
+            c2_vp = [m for m in c2.get_received() if m['name'] == 'board_viewport_broadcast']
+            self.assertEqual(len(c2_vp), 1)
+            self.assertEqual(c2_vp[0]['args'][0]['user_id'], 'u1')
+            self.assertEqual(c2_vp[0]['args'][0]['center_x'], 420.5)
+            self.assertEqual(c2_vp[0]['args'][0]['zoom'], 1.4)
+
+            c3 = socketio.test_client(self.app)
+            try:
+                c3.emit('join_board', {
+                    'token': token,
+                    'user_id': 'u3',
+                    'initials': 'CC',
+                    'access_token': access_token,
+                })
+                c3_state = [m for m in c3.get_received() if m['name'] == 'board_state'][0]['args'][0]
+                u1_entry = next(u for u in c3_state['users'] if u['user_id'] == 'u1')
+                self.assertEqual(u1_entry['viewport']['center_x'], 420.5)
+                self.assertEqual(u1_entry['viewport']['center_y'], -180.0)
+            finally:
+                if c3.is_connected():
+                    c3.disconnect()
+
+            c1.get_received()
+            c2.get_received()
+
             el = {
                 'id': 'rect1',
                 'type': 'rect',

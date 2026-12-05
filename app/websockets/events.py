@@ -756,6 +756,35 @@ def on_board_cursor(data):
     }, room=_board_room_name(board_token), include_self=False)
 
 
+@socketio.on('board_viewport')
+def on_board_viewport(data):
+    board_token = str(data.get('token') or '').strip()
+    if not board_token:
+        return
+    session_info = board_sessions.get(request.sid)
+    if not session_info or session_info.get('room') != board_token:
+        return
+
+    try:
+        center_x = float(data.get('center_x', 0))
+        center_y = float(data.get('center_y', 0))
+        zoom = float(data.get('zoom', 1))
+    except (TypeError, ValueError):
+        return
+
+    viewport = {'center_x': center_x, 'center_y': center_y, 'zoom': zoom}
+    user_id = session_info['user_id']
+    if board_token in board_users and user_id in board_users[board_token]:
+        board_users[board_token][user_id]['viewport'] = viewport
+
+    emit('board_viewport_broadcast', {
+        'user_id': user_id,
+        'initials': session_info['initials'],
+        'color': session_info['color'],
+        **viewport,
+    }, room=_board_room_name(board_token), include_self=False)
+
+
 @socketio.on('board_delete_broadcast')
 def on_board_delete_broadcast(data):
     board_token = str(data.get('token') or '').strip()
