@@ -1,5 +1,5 @@
 import math
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 import boto3
 from botocore.config import Config as BotoConfig
@@ -261,6 +261,101 @@ class R2Service:
             return True
         except Exception:
             return False
+
+    @classmethod
+    def purge_bucket(
+        cls,
+        active_keys: set[str] | None = None,
+        include_active: bool = False,
+        multipart_max_age_minutes: int = 30,
+    ) -> dict:
+        if not cls.is_configured():
+            return {'objects_deleted': 0, 'multiparts_aborted': 0, 'total': 0}
+
+        client = cls._client()
+        keep_keys = active_keys or set()
+        objects_deleted = 0
+        multiparts_aborted = 0
+
+        # 1. List and delete objects (batch up to 1000 keys per DeleteObjects call)
+        continuation = None
+        while True:
+            kwargs = {'Bucket': Config.R2_BUCKET_NAME, 'MaxKeys': 1000}
+            if continuation:
+                kwargs['ContinuationToken'] = continuation
+            res = client.list_objects_v2(**kwargs)
+            cls.increment_class_a_ops(1)
+
+            to_delete = []
+            for obj in res.get('Contents') or []:
+                key = obj.get('Key')
+                if not key:
+                    continue
+                if include_active or key not in keep_keys:
+                    to_delete.append({'Key': key})
+
+            for i in range(0, len(to_delete), 1000):
+                batch = to_delete[i:i + 1000]
+                client.delete_objects(
+                    Bucket=Config.R2_BUCKET_NAME,
+                    Delete={'Objects': batch, 'Quiet': True},
+                )
+                cls.increment_class_a_ops(1)
+                objects_deleted += len(batch)
+
+            if not res.get('IsTruncated'):
+                break
+            continuation = res.get('NextContinuationToken')
+
+        # 2. Abort incomplete multipart uploads
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=multipart_max_age_minutes)
+        key_marker = None
+        upload_id_marker = None
+        while True:
+            mp_kwargs = {'Bucket': Config.R2_BUCKET_NAME, 'MaxUploads': 1000}
+            if key_marker:
+                mp_kwargs['KeyMarker'] = key_marker
+            if upload_id_marker:
+                mp_kwargs['UploadIdMarker'] = upload_id_marker
+            mp_res = client.list_multipart_uploads(**mp_kwargs)
+            cls.increment_class_a_ops(1)
+
+            for up in mp_res.get('Uploads') or []:
+                up_key = up.get('Key')
+                up_id = up.get('UploadId')
+                if not up_key or not up_id:
+                    continue
+                initiated = up.get('Initiated')
+                should_abort = include_active
+                if not should_abort:
+                    if initiated is None:
+                        should_abort = True
+                    else:
+                        if initiated.tzinfo is None:
+                            initiated = initiated.replace(tzinfo=timezone.utc)
+                        should_abort = initiated <= cutoff
+                if should_abort:
+                    try:
+                        client.abort_multipart_upload(
+                            Bucket=Config.R2_BUCKET_NAME,
+                            Key=up_key,
+                            UploadId=up_id,
+                        )
+                        cls.increment_class_a_ops(1)
+                        multiparts_aborted += 1
+                    except Exception:
+                        pass
+
+            if not mp_res.get('IsTruncated'):
+                break
+            key_marker = mp_res.get('NextKeyMarker')
+            upload_id_marker = mp_res.get('NextUploadIdMarker')
+
+        return {
+            'objects_deleted': objects_deleted,
+            'multiparts_aborted': multiparts_aborted,
+            'total': objects_deleted + multiparts_aborted,
+        }
 
     @classmethod
     def get_usage_telemetry(cls) -> dict:

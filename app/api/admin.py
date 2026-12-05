@@ -96,12 +96,13 @@ def stop_screen(token):
 def clean_storage():
     data = request.json or {}
     mode = data.get('mode', 'expired')
-    if mode not in ('expired', 'orphans', 'all'):
+    if mode not in ('expired', 'orphans', 'all', 'r2_orphans', 'r2_all'):
         return jsonify({'error': 'Invalid cleanup mode'}), 400
 
     ok, result = AdminService.clean_storage(mode, ip_address=request.remote_addr)
     if not ok:
-        return jsonify({'error': result}), 500
+        status = 400 if 'not enabled' in str(result).lower() else 500
+        return jsonify({'error': result}), status
     return jsonify({
         'mode': mode,
         'items_processed': result,

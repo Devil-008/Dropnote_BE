@@ -1,10 +1,11 @@
-from flask import Blueprint, request, jsonify, send_from_directory, send_file, current_app
+from flask import Blueprint, request, jsonify, send_from_directory, Response, current_app
+from urllib.parse import quote
 from ..core.config import Config
 from ..services.file_service import FileService
 from ..services.r2_service import R2Service
 from ..models import DownloadLog
 from .. import db, socketio
-from datetime import datetime
+from datetime import datetime, timedelta
 import io
 import os
 import uuid
@@ -141,7 +142,14 @@ def download_file(token):
     if not FileService.validate_password(share, password):
         return jsonify({"error": "Invalid password"}), 401
         
-    # Log download
+    # Log download & extend active transfer grace window so a download started near the
+    # 10-minute mark is never killed mid-transfer.
+    is_r2 = R2Service.is_r2_storage(share.file.storage_path)
+    grace_minutes = 15 if is_r2 else 10
+    grace_deadline = datetime.utcnow() + timedelta(minutes=grace_minutes)
+    if not share.expires_at or share.expires_at < grace_deadline:
+        share.expires_at = grace_deadline
+
     log = DownloadLog(
         share_id=share.id,
         ip_address=request.remote_addr,
@@ -151,21 +159,32 @@ def download_file(token):
     db.session.add(log)
     db.session.commit()
 
-    def _notify_sender(downloaded_name: str, is_bundle_item: bool):
+    def _emit_share_status(
+        event_name: str,
+        downloaded_name: str,
+        is_bundle_item: bool,
+        dl_count: int,
+        dl_token: str = token,
+    ):
         try:
             socketio.emit(
-                'share_downloaded',
+                event_name,
                 {
-                    'token': token,
+                    'token': dl_token,
                     'file_name': downloaded_name,
-                    'download_count': share.download_count,
+                    'download_count': dl_count,
                     'is_bundle_item': is_bundle_item,
                     'downloaded_at': datetime.utcnow().isoformat() + 'Z',
                 },
-                room=f"share:{token}",
+                room=f"share:{dl_token}",
             )
         except Exception as e:
-            print(f"Warning: Could not emit share_downloaded event: {e}")
+            print(f"Warning: Could not emit {event_name} event: {e}")
+
+    dl_count_snapshot = int(share.download_count or 1)
+    dl_share_id = share.id
+    dl_original_name = share.file.original_name
+    app_obj = current_app._get_current_object()
 
     # Individual member download from a multi-file bundle
     if file_index is not None:
@@ -178,56 +197,125 @@ def download_file(token):
         if member_bytes is None:
             return jsonify({"error": "File not found in bundle"}), 404
 
-        _notify_sender(member_name, True)
-        return send_file(
-            io.BytesIO(member_bytes),
-            mimetype=member_mime,
-            as_attachment=True,
-            download_name=member_name,
+        _emit_share_status('share_download_started', member_name, True, dl_count_snapshot)
+        safe_member_name = (member_name or 'download').replace('"', '')
+        member_len = len(member_bytes)
+
+        def generate_member():
+            completed = False
+            try:
+                chunk_sz = 256 * 1024
+                for off in range(0, member_len, chunk_sz):
+                    yield member_bytes[off:off + chunk_sz]
+                completed = True
+            finally:
+                if completed:
+                    with app_obj.app_context():
+                        _emit_share_status('share_downloaded', member_name, True, dl_count_snapshot)
+
+        return Response(
+            generate_member(),
+            mimetype=member_mime or 'application/octet-stream',
+            headers={
+                'Content-Length': str(member_len),
+                'Content-Disposition': f"attachment; filename*=UTF-8''{quote(safe_member_name)}",
+            },
         )
 
-    _notify_sender(share.file.original_name, False)
+    _emit_share_status('share_download_started', dl_original_name, False, dl_count_snapshot)
 
-    if R2Service.is_r2_storage(share.file.storage_path):
+    if is_r2:
         obj_key = R2Service.extract_object_key(share.file.storage_path)
         presigned_url = R2Service.generate_download_url(
             obj_key,
-            share.file.original_name,
-            expires_in=300,
+            dl_original_name,
+            expires_in=900,
         )
         try:
             from ..tasks.cleanup import delete_share_task
-            # Allow recipient up to 5 minutes to stream large (>1 GB) file directly from R2 before deleting
-            delete_share_task.apply_async((share.id,), countdown=300)
+            # Fallback auto-wipe 15 minutes after download starts (deleted in 10s once confirmed complete)
+            delete_share_task.apply_async((dl_share_id,), countdown=900)
         except Exception as e:
             print(f"Warning: Could not schedule R2 delete_share_task: {e}")
 
         return jsonify({
             "direct_r2": True,
             "download_url": presigned_url,
-            "file_name": share.file.original_name,
+            "file_name": dl_original_name,
             "size": share.file.size_bytes,
             "is_e2ee": FileService.is_e2ee_share(share),
         }), 200
 
-    directory = os.path.join(current_app.config['UPLOAD_FOLDER'], share.file.storage_path)
-    response = send_from_directory(
-        directory, 
-        "original_file", 
-        as_attachment=True, 
-        download_name=share.file.original_name
+    file_path = os.path.join(
+        current_app.config['UPLOAD_FOLDER'], share.file.storage_path, "original_file"
     )
-    
-    @response.call_on_close
-    def schedule_deletion():
+    if not os.path.exists(file_path):
+        return jsonify({"error": "File payload missing from storage"}), 404
+
+    file_len = os.path.getsize(file_path)
+    safe_dl_name = (dl_original_name or 'download').replace('"', '')
+    dl_mime = share.file.mime_type or 'application/octet-stream'
+
+    def generate_local():
+        completed = False
         try:
-            from ..tasks.cleanup import delete_share_task
-            # Queue task with a short delay to ensure file locks are released by the OS
-            delete_share_task.apply_async((share.id,), countdown=5)
-        except Exception as e:
-            print(f"Warning: Could not schedule delete_share_task after download. Celery/Redis might be down. Error: {e}")
-            
-    return response
+            with open(file_path, 'rb') as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            completed = True
+        finally:
+            if completed:
+                with app_obj.app_context():
+                    _emit_share_status('share_downloaded', dl_original_name, False, dl_count_snapshot)
+                    try:
+                        from ..tasks.cleanup import delete_share_task
+                        delete_share_task.apply_async((dl_share_id,), kwargs={'force': True}, countdown=5)
+                    except Exception as e:
+                        print(f"Warning: Could not schedule delete_share_task after download. Celery/Redis might be down. Error: {e}")
+
+    return Response(
+        generate_local(),
+        mimetype=dl_mime,
+        headers={
+            'Content-Length': str(file_len),
+            'Content-Disposition': f"attachment; filename*=UTF-8''{quote(safe_dl_name)}",
+        },
+    )
+
+
+@files_bp.route('/r2/download-complete/<token>', methods=['POST'])
+def r2_confirm_downloaded(token):
+    share = FileService.get_share_by_token(token)
+    if not share:
+        return jsonify({"ok": True}), 200
+
+    dl_count_snapshot = int(share.download_count or 1)
+    dl_original_name = share.file.original_name if share.file else 'file'
+    try:
+        socketio.emit(
+            'share_downloaded',
+            {
+                'token': token,
+                'file_name': dl_original_name,
+                'download_count': dl_count_snapshot,
+                'is_bundle_item': False,
+                'downloaded_at': datetime.utcnow().isoformat() + 'Z',
+            },
+            room=f"share:{token}",
+        )
+    except Exception as e:
+        print(f"Warning: Could not emit R2 share_downloaded event: {e}")
+
+    try:
+        from ..tasks.cleanup import delete_share_task
+        delete_share_task.apply_async((share.id,), kwargs={'force': True}, countdown=10)
+    except Exception as e:
+        print(f"Warning: Could not schedule R2 cleanup after confirm: {e}")
+
+    return jsonify({"ok": True}), 200
 
 @files_bp.route('/qrcodes/<filename>', methods=['GET'])
 def get_qrcode(filename):

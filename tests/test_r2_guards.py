@@ -185,7 +185,20 @@ class R2GuardrailsTestCase(unittest.TestCase):
             self.assertTrue(dl_data['direct_r2'])
             self.assertIn('https://r2.signed/get_object', dl_data['download_url'])
             self.assertEqual(mock_del_task.call_count, 2)
-            self.assertEqual(mock_del_task.call_args.kwargs.get('countdown'), 300)
+            self.assertEqual(mock_del_task.call_args.kwargs.get('countdown'), 900)
+
+            # Starting download should have extended expires_at into the future (>10m grace)
+            share_after_dl = FileShare.query.filter_by(share_token=token).first()
+            self.assertGreater(
+                share_after_dl.expires_at,
+                datetime.utcnow() + timedelta(minutes=11),
+            )
+
+            # Old initial expiry task (force=False) must NOT delete while grace window is still active
+            from app.tasks.cleanup import delete_share_task
+            res_msg = delete_share_task(share_after_dl.id, force=False)
+            self.assertIn('extended until', res_msg)
+            self.assertIsNotNone(FileShare.query.filter_by(share_token=token).first())
 
             share = FileShare.query.filter_by(share_token=token).first()
             FileService.delete_physical_for_file(share.file)

@@ -529,6 +529,53 @@ class AdminService:
                         except OSError:
                             pass
                 os.makedirs(qr_dir, exist_ok=True)
+            elif mode == 'r2_orphans':
+                if not R2Service.is_configured():
+                    raise ValueError('Cloudflare R2 storage is not enabled on this server.')
+                active_shares = (
+                    FileShare.query.join(File, FileShare.file_id == File.id)
+                    .filter(
+                        FileShare.is_active == True,
+                        db.or_(FileShare.expires_at.is_(None), FileShare.expires_at >= now),
+                        db.or_(
+                            File.storage_path.like(f"{R2Service.R2_PREFIX}%"),
+                            File.storage_path.like(f"{R2Service.R2_E2EE_PREFIX}%"),
+                        ),
+                    )
+                    .all()
+                )
+                active_keys = {
+                    R2Service.extract_object_key(s.file.storage_path)
+                    for s in active_shares
+                    if s.file
+                }
+                purge_res = R2Service.purge_bucket(
+                    active_keys=active_keys,
+                    include_active=False,
+                    multipart_max_age_minutes=30,
+                )
+                items_processed = purge_res['total']
+
+            elif mode == 'r2_all':
+                if not R2Service.is_configured():
+                    raise ValueError('Cloudflare R2 storage is not enabled on this server.')
+                purge_res = R2Service.purge_bucket(active_keys=set(), include_active=True)
+                r2_files = File.query.filter(
+                    db.or_(
+                        File.storage_path.like(f"{R2Service.R2_PREFIX}%"),
+                        File.storage_path.like(f"{R2Service.R2_E2EE_PREFIX}%"),
+                    )
+                ).all()
+                for f in r2_files:
+                    for s in f.shares:
+                        qr_path = os.path.join(qr_dir, f"{s.share_token}.png")
+                        if os.path.exists(qr_path):
+                            try:
+                                os.remove(qr_path)
+                            except OSError:
+                                pass
+                    db.session.delete(f)
+                items_processed = purge_res['total']
             else:
                 raise ValueError(f'Unsupported cleanup mode: {mode}')
 

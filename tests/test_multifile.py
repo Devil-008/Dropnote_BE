@@ -116,9 +116,14 @@ class MultiFileShareTestCase(unittest.TestCase):
         sio_client.emit('join_share', {'token': token})
         sio_client.get_received()  # flush any unrelated messages
 
-        # Single bundle item download should emit is_bundle_item=True
+        # Single bundle item download should emit share_download_started before body completes,
+        # then share_downloaded (is_bundle_item=True) after payload is read
         with self.client.post(f'/api/files/download/{token}', json={'file_index': 0}) as single_dl:
             self.assertEqual(single_dl.status_code, 200)
+            pre_events = sio_client.get_received()
+            self.assertTrue(any(m['name'] == 'share_download_started' for m in pre_events))
+            self.assertFalse(any(m['name'] == 'share_downloaded' for m in pre_events))
+            self.assertEqual(single_dl.data, b'Hello sender')
 
         received_partial = [m for m in sio_client.get_received() if m['name'] == 'share_downloaded']
         self.assertEqual(len(received_partial), 1)
@@ -126,9 +131,13 @@ class MultiFileShareTestCase(unittest.TestCase):
         self.assertEqual(received_partial[0]['args'][0]['file_name'], 'report.txt')
         self.assertTrue(received_partial[0]['args'][0]['is_bundle_item'])
 
-        # Full ZIP download should emit is_bundle_item=False
+        # Full ZIP download should emit is_bundle_item=False only after full stream finishes
         with self.client.post(f'/api/files/download/{token}', json={}) as full_dl:
             self.assertEqual(full_dl.status_code, 200)
+            pre_full = sio_client.get_received()
+            self.assertTrue(any(m['name'] == 'share_download_started' for m in pre_full))
+            self.assertFalse(any(m['name'] == 'share_downloaded' for m in pre_full))
+            _ = full_dl.data
 
         received_full = [m for m in sio_client.get_received() if m['name'] == 'share_downloaded']
         self.assertEqual(len(received_full), 1)

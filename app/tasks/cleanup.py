@@ -8,11 +8,20 @@ from ..services.file_service import FileService
 from ..services.note_service import NoteService
 
 @celery.task
-def delete_share_task(share_id):
+def delete_share_task(share_id, force=False):
     share = db.session.get(FileShare, share_id)
     if not share or not share.is_active:
         return "Share not found or already inactive"
-    
+
+    now = datetime.utcnow()
+    if not force and share.expires_at and share.expires_at > now:
+        # An active download extended the grace window; reschedule instead of killing mid-transfer
+        try:
+            delete_share_task.apply_async((share.id,), eta=share.expires_at)
+        except Exception:
+            pass
+        return f"Share {share_id} extended until {share.expires_at.isoformat()}; skipped early deletion."
+
     file_record = share.file
     if file_record:
         FileService.delete_physical_for_file(file_record, share.share_token)

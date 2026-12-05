@@ -2,7 +2,8 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if BACKEND_DIR not in sys.path:
@@ -210,6 +211,115 @@ class AdminApiTestCase(unittest.TestCase):
                     client.disconnect()
             screen_rooms.clear()
             screen_sids.clear()
+
+    def test_r2_bucket_cleanup_modes(self):
+        from app.services.r2_service import R2Service
+
+        orig_r2 = (
+            Config.R2_ENABLED,
+            Config.R2_ENDPOINT_URL,
+            Config.R2_ACCESS_KEY_ID,
+            Config.R2_SECRET_ACCESS_KEY,
+            Config.R2_BUCKET_NAME,
+        )
+        Config.R2_ENABLED = True
+        Config.R2_ENDPOINT_URL = 'https://test.r2.cloudflarestorage.com'
+        Config.R2_ACCESS_KEY_ID = 'k'
+        Config.R2_SECRET_ACCESS_KEY = 's'
+        Config.R2_BUCKET_NAME = 'dropnote-test'
+
+        try:
+            token = self._login()
+            headers = {'Authorization': f'Bearer {token}'}
+
+            with self.app.app_context():
+                f_active = File(
+                    id='r2-active-1',
+                    original_name='keep.bin',
+                    storage_path='r2:2026/12/05/active/keep.bin',
+                    mime_type='application/octet-stream',
+                    size_bytes=2 * 1024 * 1024 * 1024,
+                )
+                db.session.add(f_active)
+                db.session.flush()
+                db.session.add(
+                    FileShare(
+                        file_id=f_active.id,
+                        share_token='888111',
+                        expires_at=datetime.utcnow() + timedelta(minutes=10),
+                        is_active=True,
+                    )
+                )
+                db.session.commit()
+
+            mock_client = MagicMock()
+            mock_client.list_objects_v2.return_value = {
+                'Contents': [
+                    {'Key': '2026/12/05/active/keep.bin'},
+                    {'Key': '2026/12/01/stray/orphan.bin'},
+                ],
+                'IsTruncated': False,
+            }
+            mock_client.list_multipart_uploads.return_value = {
+                'Uploads': [
+                    {
+                        'Key': '2026/12/01/stalled/part.bin',
+                        'UploadId': 'up-old',
+                        'Initiated': datetime.now(timezone.utc) - timedelta(hours=2),
+                    }
+                ],
+                'IsTruncated': False,
+            }
+
+            with patch.object(R2Service, '_client', return_value=mock_client):
+                res_orph = self.client.post(
+                    '/api/admin/storage/clean',
+                    json={'mode': 'r2_orphans'},
+                    headers=headers,
+                )
+                self.assertEqual(res_orph.status_code, 200)
+                self.assertEqual(res_orph.get_json()['items_processed'], 2)
+                mock_client.delete_objects.assert_called_once_with(
+                    Bucket='dropnote-test',
+                    Delete={'Objects': [{'Key': '2026/12/01/stray/orphan.bin'}], 'Quiet': True},
+                )
+                mock_client.abort_multipart_upload.assert_called_once_with(
+                    Bucket='dropnote-test',
+                    Key='2026/12/01/stalled/part.bin',
+                    UploadId='up-old',
+                )
+
+                mock_client.reset_mock()
+                mock_client.list_objects_v2.return_value = {
+                    'Contents': [{'Key': '2026/12/05/active/keep.bin'}],
+                    'IsTruncated': False,
+                }
+                mock_client.list_multipart_uploads.return_value = {
+                    'Uploads': [],
+                    'IsTruncated': False,
+                }
+                res_all = self.client.post(
+                    '/api/admin/storage/clean',
+                    json={'mode': 'r2_all'},
+                    headers=headers,
+                )
+                self.assertEqual(res_all.status_code, 200)
+                self.assertEqual(res_all.get_json()['items_processed'], 1)
+                mock_client.delete_objects.assert_called_once_with(
+                    Bucket='dropnote-test',
+                    Delete={'Objects': [{'Key': '2026/12/05/active/keep.bin'}], 'Quiet': True},
+                )
+
+            with self.app.app_context():
+                self.assertIsNone(db.session.get(File, 'r2-active-1'))
+        finally:
+            (
+                Config.R2_ENABLED,
+                Config.R2_ENDPOINT_URL,
+                Config.R2_ACCESS_KEY_ID,
+                Config.R2_SECRET_ACCESS_KEY,
+                Config.R2_BUCKET_NAME,
+            ) = orig_r2
 
 
 if __name__ == '__main__':
