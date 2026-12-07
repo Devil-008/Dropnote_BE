@@ -1,5 +1,6 @@
 from datetime import datetime
 import random
+import time
 import uuid
 from flask import request
 from flask_socketio import emit, join_room, leave_room
@@ -20,6 +21,12 @@ board_users = {}
 screen_rooms = {}
 # Mapping socket_id -> {room, role: 'presenter' | 'viewer'}
 screen_sids = {}
+
+# Remote Desktop rooms (zero-media-load WebRTC P2P signaling):
+# room_token -> {host_sid, controller_sid, pending_sid, permission, device_label, started_at, pair_expires_at}
+remote_rooms = {}
+# Mapping socket_id -> {room, role: 'host' | 'controller'}
+remote_sids = {}
 
 LIGHT_COLORS = [
     '#38bdf8', # Sky blue
@@ -192,6 +199,9 @@ def on_disconnect():
 
     if sid in board_sessions:
         _handle_board_leave(sid)
+
+    if sid in remote_sids:
+        _handle_remote_leave(sid)
 
 @socketio.on('delete_note_broadcast')
 def on_delete_broadcast(data):
@@ -790,3 +800,254 @@ def on_board_delete_broadcast(data):
     board_token = str(data.get('token') or '').strip()
     if board_token:
         emit('board_deleted_broadcast', {'reason': 'deleted'}, room=_board_room_name(board_token), include_self=False)
+
+
+# =========================================================
+# P2P Remote Desktop Control Signaling (Zero VPS Media Load)
+# =========================================================
+
+def _remote_room_name(token: str) -> str:
+    return f"remote:{token}"
+
+
+def _handle_remote_leave(sid: str):
+    info = remote_sids.pop(sid, None)
+    if not info:
+        return
+    token = info['room']
+    role = info['role']
+    room_name = _remote_room_name(token)
+    leave_room(room_name)
+
+    room = remote_rooms.get(token)
+    if not room:
+        return
+
+    if role == 'host' and room.get('host_sid') == sid:
+        emit('remote_ended', {'reason': 'Desktop host disconnected'}, room=room_name, include_self=False)
+        for peer_key in ('controller_sid', 'pending_sid'):
+            peer_sid = room.get(peer_key)
+            if peer_sid:
+                remote_sids.pop(peer_sid, None)
+        remote_rooms.pop(token, None)
+    elif role == 'controller':
+        was_active = room.get('controller_sid') == sid
+        was_pending = room.get('pending_sid') == sid
+        if was_active:
+            room['controller_sid'] = None
+            room['permission'] = 'pending'
+        if was_pending:
+            room['pending_sid'] = None
+        host_sid = room.get('host_sid')
+        if host_sid and (was_active or was_pending):
+            emit('remote_controller_left', {'controller_sid': sid}, room=host_sid)
+
+
+@socketio.on('remote_join')
+def on_remote_join(data):
+    token = str(data.get('token') or '').strip()
+    role = data.get('role')
+    if not token or role not in ('host', 'controller'):
+        return
+
+    sid = request.sid
+    room_name = _remote_room_name(token)
+    device_label = str(data.get('device_name') or '').strip()[:48]
+
+    if role == 'host':
+        existing = remote_rooms.get(token)
+        if existing and existing.get('host_sid') != sid:
+            old_host_sid = existing.get('host_sid')
+            if old_host_sid:
+                remote_sids.pop(old_host_sid, None)
+            for peer_key in ('controller_sid', 'pending_sid'):
+                peer_sid = existing.get(peer_key)
+                if peer_sid:
+                    emit('remote_ended', {'reason': 'Host started a new session'}, room=peer_sid)
+                    remote_sids.pop(peer_sid, None)
+
+        ttl_raw = data.get('pair_ttl_seconds', 120)
+        try:
+            pair_ttl = max(30, min(600, int(ttl_raw)))
+        except (TypeError, ValueError):
+            pair_ttl = 120
+
+        remote_rooms[token] = {
+            'host_sid': sid,
+            'controller_sid': None,
+            'pending_sid': None,
+            'permission': 'pending',
+            'host_bridge_ready': bool(data.get('bridge_ready')),
+            'device_label': device_label or 'Desktop Host',
+            'started_at': datetime.utcnow().isoformat() + 'Z',
+            'pair_expires_at': time.monotonic() + pair_ttl,
+        }
+        remote_sids[sid] = {'room': token, 'role': 'host'}
+        join_room(room_name)
+        emit('remote_room_state', {
+            'token': token,
+            'self_sid': sid,
+            'pair_ttl_seconds': pair_ttl,
+            'bridge_ready': remote_rooms[token]['host_bridge_ready'],
+        })
+        return
+
+    # Controller (Mobile / Tablet) joining
+    room = remote_rooms.get(token)
+    if not room or not room.get('host_sid'):
+        emit('remote_error', {'error': 'Remote host is offline or code is invalid.'})
+        return
+
+    active_controller = room.get('controller_sid')
+    pending_controller = room.get('pending_sid')
+    if (active_controller and active_controller != sid) or (pending_controller and pending_controller != sid):
+        emit('remote_error', {
+            'error': 'Another device is already paired or awaiting approval on this host.',
+            'room_busy': True,
+        })
+        return
+
+    if not active_controller and time.monotonic() > float(room.get('pair_expires_at') or 0):
+        emit('remote_error', {
+            'error': 'QR pairing code expired. Refresh the QR code on your laptop to connect.',
+            'pair_expired': True,
+        })
+        return
+
+    room['pending_sid'] = sid
+    room['permission'] = 'pending'
+    remote_sids[sid] = {'room': token, 'role': 'controller'}
+    join_room(room_name)
+
+    emit('remote_waiting_approval', {
+        'token': token,
+        'self_sid': sid,
+        'host_label': room.get('device_label') or 'Desktop Host',
+        'host_bridge_ready': bool(room.get('host_bridge_ready')),
+    })
+    emit('remote_controller_request', {
+        'controller_sid': sid,
+        'device_name': device_label or 'Mobile / Tablet Controller',
+    }, room=room['host_sid'])
+
+
+@socketio.on('remote_refresh_pair')
+def on_remote_refresh_pair(data):
+    token = str(data.get('token') or '').strip()
+    room = remote_rooms.get(token)
+    if not room or room.get('host_sid') != request.sid:
+        return {'ok': False, 'error': 'Only the desktop host can refresh the QR code.'}
+
+    try:
+        pair_ttl = max(30, min(600, int(data.get('pair_ttl_seconds', 120))))
+    except (TypeError, ValueError):
+        pair_ttl = 120
+
+    room['pair_expires_at'] = time.monotonic() + pair_ttl
+    if 'bridge_ready' in data:
+        room['host_bridge_ready'] = bool(data.get('bridge_ready'))
+    return {'ok': True, 'pair_ttl_seconds': pair_ttl}
+
+
+@socketio.on('remote_control_decision')
+def on_remote_control_decision(data):
+    token = str(data.get('token') or '').strip()
+    target_sid = str(data.get('target_sid') or '').strip()
+    decision = data.get('decision')
+    if not token or not target_sid or decision not in ('control', 'view_only', 'deny'):
+        return {'ok': False, 'error': 'Invalid decision payload.'}
+
+    room = remote_rooms.get(token)
+    if not room or room.get('host_sid') != request.sid:
+        return {'ok': False, 'error': 'Only the desktop host can approve controllers.'}
+
+    target_session = remote_sids.get(target_sid)
+    if not target_session or target_session.get('room') != token or target_session.get('role') != 'controller':
+        return {'ok': False, 'error': 'Controller is no longer connected.'}
+
+    if decision == 'deny':
+        if room.get('controller_sid') == target_sid:
+            room['controller_sid'] = None
+        if room.get('pending_sid') == target_sid:
+            room['pending_sid'] = None
+        room['permission'] = 'pending'
+        remote_sids.pop(target_sid, None)
+        emit('remote_denied', {'reason': 'Access denied by desktop host.'}, room=target_sid)
+        return {'ok': True}
+
+    room['controller_sid'] = target_sid
+    if room.get('pending_sid') == target_sid:
+        room['pending_sid'] = None
+    room['permission'] = decision
+
+    emit('remote_approved', {
+        'token': token,
+        'permission': decision,
+        'host_sid': room['host_sid'],
+    }, room=target_sid)
+    emit('remote_controller_ready', {
+        'controller_sid': target_sid,
+        'permission': decision,
+    }, room=room['host_sid'])
+    return {'ok': True, 'permission': decision}
+
+
+@socketio.on('remote_signal')
+def on_remote_signal(data):
+    token = str(data.get('token') or '').strip()
+    target_sid = str(data.get('target_sid') or '').strip()
+    signal = data.get('signal')
+    if not token or not target_sid or not signal:
+        return
+
+    sid = request.sid
+    sender = remote_sids.get(sid)
+    target = remote_sids.get(target_sid)
+    room = remote_rooms.get(token)
+    if (
+        not room
+        or not sender
+        or not target
+        or sender.get('room') != token
+        or target.get('room') != token
+    ):
+        return
+
+    # Only allow signaling between host and the approved active controller
+    valid_pair = (
+        (sid == room.get('host_sid') and target_sid == room.get('controller_sid'))
+        or (sid == room.get('controller_sid') and target_sid == room.get('host_sid'))
+    )
+    if not valid_pair:
+        return
+
+    emit('remote_signal', {
+        'from_sid': sid,
+        'token': token,
+        'signal': signal,
+    }, room=target_sid)
+
+
+@socketio.on('remote_revoke')
+def on_remote_revoke(data):
+    token = str(data.get('token') or '').strip()
+    room = remote_rooms.get(token)
+    if not room or room.get('host_sid') != request.sid:
+        return
+
+    controller_sid = room.get('controller_sid') or room.get('pending_sid')
+    if controller_sid:
+        remote_sids.pop(controller_sid, None)
+        emit('remote_revoked', {'reason': 'Session stopped by desktop host.'}, room=controller_sid)
+    room['controller_sid'] = None
+    room['pending_sid'] = None
+    room['permission'] = 'pending'
+
+
+@socketio.on('remote_leave')
+def on_remote_leave(data):
+    token = str(data.get('token') or '').strip()
+    if not token:
+        return
+    if request.sid in remote_sids:
+        _handle_remote_leave(request.sid)
